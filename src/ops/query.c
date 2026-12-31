@@ -25879,7 +25879,6 @@ static bool whole_agg_quoted_runs(ray_t* x, ray_t* tbl) {
     return r == AW_WHOLE;
 }
 static bool eval_code_reads_none(ray_t* e, ray_t* tbl);
-static bool eval_may_call_agg(ray_t* e, ray_t* tbl);
 static bool aw_cols_have(const int64_t* ids, int64_t n, int64_t id);
 /* Is `expr`, a keyless output, an aggregate of its own whose argument runs
  * none around an eval: (sum (eval (quote (sum v)))) is evaluated as before,
@@ -30891,8 +30890,8 @@ static ray_t* quoted_count_whole_column(ray_t* expr, ray_t* tbl) {
  * the columns it reads, not every column of the table (#3274).  With
  * `all`, code the read could not follow, the columns are bound as for any
  * output (bind_referenced_columns): those fixed code reads, a quote or a
- * list of literals (#3315), else every column.  With
- * `read`, it is set when the run read a column, as the route beside a
+ * list of literals (#3315), else every column.  Set *read when the
+ * run read a column, as the route beside a
  * scalar output counts the reads (ray_env_row_reads, #3164, #3298). */
 static ray_t* eval_reads_whole(ray_t* expr, ray_t* tbl, const int64_t* ids, int64_t n, bool all, bool* read) {
     if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
@@ -30920,13 +30919,10 @@ static ray_t* eval_reads_whole(ray_t* expr, ray_t* tbl, const int64_t* ids, int6
     g_active_query_row = -1;
     /* the reads counted in the frame pushed above; an enclosing count's
      * frame listed, so a read of it is still that argument's (row_track_begin) */
-    row_track_t saved = {0};
-    if (read) saved = row_track_begin(ray_env_scope_depth() - 1, tbl);
+    row_track_t saved = row_track_begin(ray_env_scope_depth() - 1, tbl);
     ray_t* result = err ? err : query_eval_bound(expr, tbl);
-    if (read) {
-        *read = ray_env_row_reads != saved.reads;
-        row_track_end(&saved);
-    }
+    *read = ray_env_row_reads != saved.reads;
+    row_track_end(&saved);
     if (result && !RAY_IS_ERR(result)) result = ray_lazy_materialize(result);
     g_active_query_table = aqt;
     g_active_query_row = aqr;
@@ -41420,15 +41416,13 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
              * collection was counted by the rows, and parsed code saw no
              * column the query text does not name.  A collection or a
              * string is aggregated as it stands.  Any other atom stands for
-             * every row (#3175), but one that code which can call an
-             * aggregate gives after reading a column is reduced from the
-             * rows: one value, as beside a scalar output.  Code the walk
+             * every row (#3175) unless the run read a column, including in
+             * a helper: then it is one value (#3527).  Code the walk
              * cannot follow sees the columns any output's binding gives it
              * (bind_referenced_columns, #3315). */
             int reads = eval_code_reads(agg_src_expr, tbl, &read_ids, &n_read);
             bool read = false;
-            src = eval_reads_whole(agg_src_expr, tbl, read_ids, n_read, reads == AW_DYNAMIC,
-                                   reads != AW_WHOLE ? &read : NULL);
+            src = eval_reads_whole(agg_src_expr, tbl, read_ids, n_read, reads == AW_DYNAMIC, &read);
             if (src && !RAY_IS_ERR(src) && ray_is_atom(src) && src->type != -RAY_STR && !read)
                 src = scalar_agg_rows(src, nrows);
         } else if (nrows > 0 && agg_over_eval(agg_src_expr, tbl)) {
@@ -51313,8 +51307,7 @@ static bool eval_kept_group_count(ray_t* expr) {
  * (eval_once_t's `seen`). */
 static bool eval_group_result(ray_t* text, ray_t* tbl);
 static ray_t* eval_noted(ray_t* x, bool count, bool known_group);
-/* The same, of an `eval` whose code can call an aggregate (eval_may_call_agg)
- * in a keyless output, noting whether its run read a column
+/* The same for an `eval` in a keyless output, noting whether its run read a column
  * (g_eval_agg_read): only that code's atom is one value, as on the bare
  * route (#3298); any other code's stands for every row as before (#3175). */
 static ray_t* eval_noted_read(ray_t* x, bool count) {
@@ -51660,8 +51653,9 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows, s
     bool changed = false;
     ray_t* f = scope == SUM_OUTPUT || scope == SUM_OPERAND ? fv_head_builtin(e, c->tbl) : NULL;
     const void* fp = f ? (const void*)(uintptr_t)f->i64 : NULL;
-    /* keyless, code that can call an aggregate notes its column reads (#3298) */
-    bool agg_read = call && !c->once && eval_may_call_agg(e, c->tbl);
+    /* Only grouped outputs have an eval_once cache. Keyless evals note
+     * actual column reads even when the code calls no aggregate (#3527). */
+    bool agg_read = call && !c->once;
     for (int64_t k = 0; k < e->len; k++) {
         ray_t* x = k == 0 && call ? ray_fn_core_unary("eval", RAY_FN_NONE,
                                                       agg_read ? (count_rows ? eval_count_read_noted_fn : eval_read_noted_fn)
@@ -76720,18 +76714,6 @@ static bool eval_code_reads_none(ray_t* e, ray_t* tbl) {
     int r = eval_code_reads(e, tbl, &ids, &n);
     if (ids) ray_free_raw(ids);
     return r != AW_DYNAMIC && n == 0;
-}
-
-/* Can the code of the eval call `e` call an aggregate, by any name or
- * function it reaches, or can the walk not follow it (eval_code_reads)?
- * The keyless routes take such code's atom as one value once its run read
- * a column (#3298); any other code is left as it was. */
-static bool eval_may_call_agg(ray_t* e, ray_t* tbl) {
-    int64_t* ids = NULL;
-    int64_t n = 0;
-    int r = eval_code_reads(e, tbl, &ids, &n);
-    if (ids) ray_free_raw(ids);
-    return r != AW_WHOLE;
 }
 
 /* Is `e` eval of fixed code, a name holding data or (parse "text")?  Over

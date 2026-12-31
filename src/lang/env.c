@@ -1402,6 +1402,12 @@ static bool env_tracked_capture(const ray_scope_frame_t* f, int32_t i) {
     return false;
 }
 
+/* A helper binds a free column in its own call frame. Count it only
+ * inside eval of the tracked query, never for a nested query (#3527). */
+static __attribute__((noinline)) void env_count_helper_read(int32_t t) {
+    if (ray_eval_text_depth > t && !ray_env_query_scope_above(t + 1)) ray_env_row_reads++;
+}
+
 /* A value read of binding `i` of frame `d`, `f`, while reads are counted:
  * one of the counted frame's, or of a capture of its column; or one of an
  * enclosing count's frame (ray_env_row_outer). */
@@ -1413,6 +1419,8 @@ static __attribute__((noinline)) void env_count_read(const ray_scope_frame_t* f,
         if (d == t && f->kind == RAY_SCOPE_QUERY && query_user_let(f, i)) ray_env_row_let_reads++;
         return;
     }
+    if (d > t && f->kind == RAY_SCOPE_CALL && f->table && i >= f->table_from)
+        env_count_helper_read(t);
     for (int32_t k = 0; d < t && k < ray_env_row_outer_n; k++)
         if (ray_env_row_outer[k] == d) {
             ray_env_row_outer_reads++;
@@ -1465,7 +1473,14 @@ RAY_INLINE ray_t* env_lookup_flat_walk(int64_t sym_id, uint8_t* rows, bool in_ca
             }
             if (f->kind == RAY_SCOPE_CALL) {
                 ray_t* v = env_call_frame_value(f, sym_id);
-                if (v) { if (rows) *rows = outer ? RAY_ROWS_OUTER : 1; return v; }
+                if (v) {
+                    if (rows) *rows = outer ? RAY_ROWS_OUTER : 1;
+                    /* First read just appended the binding. Later reads
+                     * find it in the loop above. */
+                    if (counted && RAY_UNLIKELY(ray_env_row_track_frame >= 0))
+                        env_count_helper_read(ray_env_row_track_frame);
+                    return v;
+                }
                 break;
             }
         }
