@@ -5800,6 +5800,16 @@ static test_result_t test_radix_topn_waves_gen2(void) {
  * four of 250k; 128 rows a partition, eight of a million rows in 1024
  * partitions); with the room the box has, one pass, and one pass too when
  * the room is the pools the workers emptied in the runs before. */
+/* The spill pools of the pool workers' heaps. */
+static void rs_count_spill_pools(ray_heap_t* h, void* ctx) {
+    for (uint32_t i = 0; i < h->pool_count; i++) *(int64_t*)ctx += h->pools[i].backed;
+}
+static int64_t rs_worker_spill_pools(void) {
+    int64_t n = 0;
+    ray_pool_each_worker_heap(rs_count_spill_pools, &n);
+    return n;
+}
+
 static test_result_t test_radix_slices(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
@@ -5830,7 +5840,7 @@ static test_result_t test_radix_slices(void) {
         "(select {from:rs_t by:[c v] sf:(sum f) dv:(dev w) n:(count v)})",
         "(select {from:rs_n by:[a b] n:(count w) sw:(sum w) sf:(sum f) mn:(min f)})",
         "(select {from:rs_n by:c n:(count f) sf:(sum f) af:(avg f) mx:(max w)})",
-        "(select {from:rs_t by:[a b c] n:(count b) sv:(sum v) where:(< w 1600)})",
+        "(select {from:rs_t by:[a b c] n:(count b) sv:(sum v) where:(< w 1500)})",
         "(select {from:rs_t by:[s a] n:(count a) sf:(sum f)})",
         "(select {from:rs_0 by:[a s] n:(count a) sv:(sum v) sf:(sum f)})",
         "(select {from:rs_0 by:c sf:(sum f) mn:(min w) where:(> w 100)})",
@@ -5931,6 +5941,42 @@ static test_result_t test_radix_slices(void) {
     TEST_ASSERT_FMT(wst.routes[AGG_ROUTE_V2_RADIX] == 1, "emptied pools: not radix");
     TEST_ASSERT_FMT(wst.radix_slices == 0, "emptied pools: slices %u (committed %lld before, %lld after; own %lld)",
                     wst.radix_slices, (long long)before, (long long)after, (long long)own);
+    ray_release(wr);
+    /* The records fit the room, a group a row beside them does not: the
+     * workers' emptied pools are given back all the same, and the groups
+     * spill nowhere.  The records of the 250k rows (twice a record and a
+     * partition id a row, a record of two keys and three inputs) take less
+     * than 32 MB; a group a row (five states, two keys, a first row and
+     * hash slots: over 100 bytes) more than 25 MB beside them. */
+    many = ray_eval_str("(count (select {from:rs_w by:a n:(count a)}))");
+    TEST_ASSERT_NOT_NULL(many); TEST_ASSERT_FALSE(RAY_IS_ERR(many));
+    TEST_ASSERT_EQ_I(many->i64, 4000000);
+    ray_release(many);
+    ray_heap_gc();
+    ray_heap_direct_cache_drain();
+    own = ray_heap_anon_reusable();
+    nhold = own / 2048 + 1;
+    hold = ray_alloc_raw((size_t)nhold * sizeof(void*));
+    TEST_ASSERT_NOT_NULL(hold);
+    for (int64_t h = 0; h < nhold; h++) hold[h] = ray_alloc_raw(2048);
+    int64_t spills = rs_worker_spill_pools();
+    before = ray_heap_anon_committed();
+    ray_heap_set_anon_watermark(before + (INT64_C(32) << 20));
+    agg_route_reset();
+    wr = ray_eval_str(shapes[0]);
+    wst = agg_route_stats();
+    ray_heap_direct_cache_drain();
+    after = ray_heap_anon_committed();
+    int64_t spilled = rs_worker_spill_pools() - spills;
+    ray_heap_set_anon_watermark(saved);
+    for (int64_t h = 0; h < nhold; h++) ray_free_raw(hold[h]);
+    ray_free_raw(hold);
+    TEST_ASSERT_NOT_NULL(wr); TEST_ASSERT_FALSE(RAY_IS_ERR(wr));
+    TEST_ASSERT_FMT(wst.routes[AGG_ROUTE_V2_RADIX] == 1, "groups' room: not radix");
+    TEST_ASSERT_FMT(wst.radix_slices == 0, "groups' room: slices %u", wst.radix_slices);
+    TEST_ASSERT_FMT(after < before && spilled == 0,
+                    "groups' room: committed %lld before, %lld after; %lld spill pools",
+                    (long long)before, (long long)after, (long long)spilled);
     ray_release(wr);
     char cleanup[256];
     snprintf(cleanup, sizeof cleanup,
