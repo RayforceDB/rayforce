@@ -58628,41 +58628,45 @@ static int64_t sg_expr_row_bytes(ray_t* e) {
 
 /* Does the select as written lower `e` whole to its plan (every call's
  * head a builtin with a place in the lowering tables), which runs it with
- * the grouping a morsel at a time, with no column as long as the table? */
-static bool sg_lowered(ray_t* e, int depth) {
-    if (!e || depth > 32) return false;
+ * the grouping a morsel at a time, with no column as long as the table?
+ * `e` is a where: sg_row_local admitted, which bounds its depth. */
+static bool sg_lowered(ray_t* e) {
     if (e->type != RAY_LIST) return true;
     if ((e->attrs & ATTR_QUOTED) || e->len < 2) return false;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* fn = es[0] && es[0]->type == -RAY_SYM && !ray_env_has_lexical_local(es[0]->i64)
               ? ray_env_get_head(es[0]->i64) : NULL;
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->aux[15] & RAY_FNQ_LOWER)) return false;
-    for (int64_t i = 1; i < e->len; i++) if (!sg_lowered(es[i], depth + 1)) return false;
+    for (int64_t i = 1; i < e->len; i++) if (!sg_lowered(es[i])) return false;
     return true;
 }
 
 /* The bytes a row the select as written takes evaluating its where: `e`
  * over the whole table: a byte a predicate's answer, 8 anything else's. */
-static int64_t sg_where_row_bytes(ray_t* e, int depth) {
-    if (!e || depth > 32 || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return 0;
+static int64_t sg_where_row_bytes(ray_t* e) {
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return 0;
     ray_t** es = (ray_t**)ray_data(e);
     static const char* const preds[] = { "==", "!=", "<", ">", "<=", ">=", "like", "nil?", "not", "and", "or" };
     ray_t* fn = es[0] && es[0]->type == -RAY_SYM ? ray_env_get_head(es[0]->i64) : NULL;
     const char* nm = fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY ? ray_fn_core_name(fn) : "";
     int64_t b = 8;
     for (size_t i = 0; i < sizeof preds / sizeof preds[0]; i++) if (strcmp(nm, preds[i]) == 0) b = 1;
-    for (int64_t i = 1; i < e->len; i++) b += sg_where_row_bytes(es[i], depth + 1);
+    for (int64_t i = 1; i < e->len; i++) b += sg_where_row_bytes(es[i]);
     return b;
 }
 
 /* The share of the rows of `tbl` the where: `where` keeps, over SG_SAMPLES
- * slices of SG_SAMPLE_ROWS rows spread over the table (the columns it
- * reads among cols[0, nc)); -1 when it raised (left to the select as
- * written, the error state as it was). */
+ * slices of SG_SAMPLE_ROWS rows at even strides over the table (the
+ * columns it reads, cols[0, nc)); -1 when it raised (left to the select as
+ * written, the error state as it was).  The table has at least
+ * 2 * SG_MIN_CHUNK rows, so every slice is whole.  Rows kept in runs, as a
+ * table sorted on a column the where: reads keeps them, are seen a slice a
+ * stride: a run's share is off by at most two strides' rows (an eighth of
+ * the table), and a run shorter than a stride may fall between slices. */
 #define SG_SAMPLES     16
 #define SG_SAMPLE_ROWS 4096
 static double sg_where_share(ray_t* tbl, const int64_t* cols, int nc, ray_t* where) {
-    int64_t nrows = ray_table_nrows(tbl), seen = 0, kept = 0;
+    int64_t nrows = ray_table_nrows(tbl), kept = 0;
     const int64_t* cid = select_clause_ids();
     ray_error_state_t es;
     ray_error_state_save(&es);
@@ -58673,23 +58677,19 @@ static double sg_where_share(ray_t* tbl, const int64_t* cols, int nc, ray_t* whe
     bool failed = false;
     for (int k = 0; k < SG_SAMPLES && !failed; k++) {
         int64_t lo = nrows / SG_SAMPLES * k;
-        int64_t hi = lo + SG_SAMPLE_ROWS < nrows ? lo + SG_SAMPLE_ROWS : nrows;
-        if (hi <= lo) break;
-        ray_t* ct = sg_chunk(tbl, cols, nc, lo, hi);
+        ray_t* ct = sg_chunk(tbl, cols, nc, lo, lo + SG_SAMPLE_ROWS);
         ray_t* d = ct && !RAY_IS_ERR(ct) ? sg_dict_new() : NULL;
         d = d ? sg_put(d, cid[0], ct) : NULL;
         d = d ? sg_put(d, cid[1], where) : NULL;
         if (ct && !RAY_IS_ERR(ct)) ray_release(ct);
         else if (ct) ray_error_free(ct);
-        ray_t* r = d ? ray_select(&d, 1) : NULL;
+        ray_t* r = d ? ray_select(&d, 1) : NULL;   /* no by: a table */
         if (d) ray_release(d);
-        if (!r || RAY_IS_ERR(r) || r->type != RAY_TABLE) {
-            if (r && RAY_IS_ERR(r)) ray_error_free(r);
-            else if (r) ray_release(r);
+        if (!r || RAY_IS_ERR(r)) {
+            if (r) ray_error_free(r);
             failed = true;
             break;
         }
-        seen += hi - lo;
         kept += ray_table_nrows(r);
         ray_release(r);
     }
@@ -58708,7 +58708,7 @@ static double sg_where_share(ray_t* tbl, const int64_t* cols, int nc, ray_t* whe
     }
     if (trace0) ray_release(trace0);
     if (raise0) ray_release(raise0);
-    return failed || seen == 0 ? -1.0 : (double)kept / (double)seen;
+    return failed ? -1.0 : (double)kept / (double)(SG_SAMPLES * SG_SAMPLE_ROWS);
 }
 
 static ray_t* select_stream_group_in(ray_t* dict, bool direct);
@@ -58908,9 +58908,9 @@ static ray_t* select_stream_group_in(ray_t* dict, bool direct) {
     /* the chunk: within an eighth of the room under the watermark at the
      * bytes a row of it takes (its columns, a transient a call, an output) */
     int64_t wm = ray_heap_anon_watermark();
-    int64_t room = wm > 0 ? wm - ray_heap_anon_committed() + ray_heap_anon_reusable() : (INT64_C(1) << 40);
-    if (room < (INT64_C(256) << 20)) room = INT64_C(256) << 20;
-    if (ray_stream_test_room_get() > 0) room = ray_stream_test_room_get();
+    int64_t real = ray_stream_test_room_get() > 0 ? ray_stream_test_room_get()
+                 : wm > 0 ? wm - ray_heap_anon_committed() + ray_heap_anon_reusable() : (INT64_C(1) << 40);
+    int64_t room = real < (INT64_C(256) << 20) ? INT64_C(256) << 20 : real;   /* the chunks' and the sink's */
     int64_t row_bytes = 0, out_bytes = 0;
     for (int i = 0; i < nc; i++) {
         ray_col_meta_t m;
@@ -58923,16 +58923,39 @@ static ray_t* select_stream_group_in(ray_t* dict, bool direct) {
     int64_t chunk = test_rows;
     if (chunk <= 0 && direct) {
         /* direct, the chunks run apart from the grouping's one pass: only
-         * where the select as written would cross the room, its where:
-         * over every row (a byte a row lowered), then its computed keys
-         * over the rows the where: keeps (a sample's share of them); the
-         * aggregates read columns in place */
-        int64_t kb = 0;
-        for (int j = 0; j < nk; j++) if (key_expr[j]) kb += sg_expr_row_bytes(key_expr[j]);
-        double wb = !where ? 0 : (double)nrows * (double)(sg_lowered(where, 0) ? 1 : sg_where_row_bytes(where, 0));
-        if (wb + (double)nrows * (double)kb <= (double)room) return NULL;
-        double share = where ? sg_where_share(tbl, cols, nc, where) : 1.0;
-        if (share < 0 || wb + share * (double)nrows * (double)kb <= (double)room) return NULL;
+         * where the select as written would cross the room under the
+         * watermark as it is.  As written, its where: runs over every row
+         * (a byte a row lowered); the grouping then evaluates its computed
+         * keys over every row, unless the where: keeps at most a quarter of
+         * them (half, in contiguous runs: group_sel_precompact), when it
+         * gathers the columns it reads (the inner outputs) over the kept
+         * rows and evaluates the keys over those.  The share of rows kept:
+         * a sample's.  Between a quarter and a half, the larger cost. */
+        double kb = 0, cw = 0;
+        for (int j = 0; j < nk; j++) if (key_expr[j]) kb += (double)sg_expr_row_bytes(key_expr[j]);
+        for (int i = 0; i < nin; i++) {
+            if (!tbl_has_col(tbl, in_name[i])) continue;
+            ray_col_meta_t m;
+            ray_table_col_meta(tbl, in_name[i], &m);
+            cw += m.type == RAY_STR ? 16 : (double)ray_sym_elem_size(m.type, m.attrs);
+        }
+        double n = (double)nrows;
+        double wb = !where ? 0 : n * (double)(sg_lowered(where) ? 1 : sg_where_row_bytes(where));
+        double most = kb > (cw + kb) / 2 ? kb : (cw + kb) / 2;   /* a row's most, whatever the share */
+        if (wb + n * most <= (double)real) return NULL;
+        double share = 1.0;
+        if (where) {
+            int64_t wcols[SG_MAX_COLS];
+            int nw = 0;
+            if (!sg_cols(where, tbl, wcols, &nw, 0)) return NULL;
+            share = sg_where_share(tbl, wcols, nw, where);
+            if (share < 0) return NULL;
+        }
+        double full = n * kb, gathered = share * n * (cw + kb);
+        double cost = !where || share * 2 > 1 ? full
+                    : share * 4 <= 1 ? gathered
+                    : (full > gathered ? full : gathered);
+        if (wb + cost <= (double)real) return NULL;
     }
     if (chunk <= 0) {
         /* nested, streaming pays where the inner result would crowd the room */
