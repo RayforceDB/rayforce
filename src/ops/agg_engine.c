@@ -9574,17 +9574,22 @@ static bool agg_radix_may_wave(int64_t n_in, uint32_t n_parts, size_t rec, size_
  * over the whole input.  One pass holds a record and a partition id for
  * every input position at once (rec + 2 bytes a row: 26 GB for a billion
  * rows of two keys and a count), however few groups they make; a sliced run
- * holds one slice's (agg_radix_group_slice_fn), and the groups.  The input
- * is sliced when its records would take more than half the room the heap's
- * anonymous watermark leaves above the committed memory.  A slice then
- * takes, with the groups it may add (at most one a row: their states, keys,
- * first rows and hash slots, agg_radix_slice_group_bytes), at most half of
- * that room; each later slice is cut to half the room left then (the
- * groups of the slices before are committed memory by then), never longer
- * than the first (its payload).  A slice is never shorter than 128 rows a
- * partition (a phase 2 over fewer rows costs more in its tables and tasks
- * than it saves), than 64K rows, nor than a 64th of the input: past the
- * room, the passes stay few.  Unknown RAM (no watermark): one pass, as
+ * holds one slice's (agg_radix_group_slice_fn), and the groups.  The room
+ * is what the heap's anonymous watermark leaves above the committed memory
+ * once the empty pools are given back (ray_heap_make_room, for up to twice
+ * a record and a group a row): a statement before leaves the workers' pools
+ * empty and counted, and the workers allocating the groups inside the
+ * dispatch cannot give them back, so the groups would spill against them.
+ * The input is sliced when its records would take more than half that
+ * room.  The first slice then takes, with the groups it may add (at most
+ * one a row: their states, keys, first rows and hash slots,
+ * agg_radix_slice_group_bytes), at most half of it.  A later slice reuses
+ * the first one's payload and ids, so it is never longer; what it adds is
+ * its new groups, at the rate of new groups a row the slices before found,
+ * within half the room left then.  A slice is never shorter than 128 rows
+ * a partition (a phase 2 over fewer rows costs more in its tables and
+ * tasks than it saves), than 64K rows, nor than a 64th of the input: past
+ * the room, the passes stay few.  Unknown RAM (no watermark): one pass, as
  * before. */
 #define AGG_RADIX_SLICE_MIN_ROWS ((int64_t)1 << 16)
 #define AGG_RADIX_SLICE_PART_ROWS 128
@@ -9601,21 +9606,26 @@ static int64_t agg_radix_slice_least(int64_t n_in, uint32_t n_parts) {
     int64_t few = (n_in + AGG_RADIX_SLICE_MAX - 1) / AGG_RADIX_SLICE_MAX;
     return least > few ? least : few;
 }
-/* Rows of the next slice: half the room left over a record, a partition
- * id and a group a row, within [least, cap]. */
-static int64_t agg_radix_slice_fit(double row, int64_t least, int64_t cap) {
-    int64_t room = ray_heap_anon_watermark() - ray_heap_anon_committed();
-    int64_t rows = room > 0 ? (int64_t)((double)room / 2 / row) : 0;
+static int64_t agg_radix_slice_room(void) {
+    return ray_heap_anon_watermark() - ray_heap_anon_committed();
+}
+/* Rows of a slice: half the room over `row` bytes a row, within
+ * [least, cap]. */
+static int64_t agg_radix_slice_fit(int64_t room, double row, int64_t least, int64_t cap) {
+    int64_t rows = room <= 0 ? 0
+                 : row * (double)cap <= (double)room / 2 ? cap
+                 : (int64_t)((double)room / 2 / row);
     if (rows < least) rows = least;
     return rows < cap ? rows : cap;
 }
 static int64_t agg_radix_slice_rows(int64_t n_in, size_t rec, uint32_t n_parts, size_t block, uint32_t n_keys) {
-    int64_t wm = ray_heap_anon_watermark();
-    if (wm <= 0 || n_in <= 0) return 0;
-    int64_t room = wm - ray_heap_anon_committed();
-    if ((double)n_in * ((double)rec + sizeof(uint16_t)) <= (double)(room > 0 ? room : 0) / 2) return 0;
+    if (ray_heap_anon_watermark() <= 0 || n_in <= 0) return 0;
     double row = (double)rec + sizeof(uint16_t) + agg_radix_slice_group_bytes(block, n_keys);
-    int64_t rows = agg_radix_slice_fit(row, agg_radix_slice_least(n_in, n_parts), n_in);
+    double need = 2 * (double)n_in * row;
+    (void)ray_heap_make_room(need < (double)INT64_MAX / 2 ? (int64_t)need : INT64_MAX / 2);
+    int64_t room = agg_radix_slice_room();
+    if ((double)n_in * ((double)rec + sizeof(uint16_t)) <= (double)(room > 0 ? room : 0) / 2) return 0;
+    int64_t rows = agg_radix_slice_fit(room, row, agg_radix_slice_least(n_in, n_parts), n_in);
     return rows < n_in ? rows : 0;
 }
 
@@ -10746,10 +10756,15 @@ static ray_t* exec_group_v2_parallel_radix(
         int oom = 0;
         ray_t* ferr = NULL;
         uint32_t n_bands = (n_parts + AGG_RADIX_PREFIX_BAND - 1) / AGG_RADIX_PREFIX_BAND;
-        double slice_row = (double)rec + sizeof(uint16_t) + agg_radix_slice_group_bytes(block, n_keys);
+        double group_bytes = agg_radix_slice_group_bytes(block, n_keys);
         int64_t slice_least = agg_radix_slice_least(n_in, n_parts);
         for (int64_t s0 = 0, len = slice; s0 < n_in && !cancelled && !oom; s0 += len) {
-            if (s0 > 0) len = agg_radix_slice_fit(slice_row, slice_least, slice);
+            if (s0 > 0) {
+                int64_t ng = 0;
+                for (uint32_t p = 0; p < n_parts; p++) ng += parts[p].ng;
+                len = agg_radix_slice_fit(agg_radix_slice_room(), (double)ng / (double)s0 * group_bytes,
+                                          slice_least, slice);
+            }
             ctx.pos_lo = s0;
             ctx.pos_hi = n_in - s0 > len ? s0 + len : n_in;
             ctx.last_slice = ctx.pos_hi == n_in;

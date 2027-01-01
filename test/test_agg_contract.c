@@ -5797,7 +5797,9 @@ static test_result_t test_radix_topn_waves_gen2(void) {
  * keys and inputs, a where: selection, a SYM key, a mapped splayed copy
  * and a compressed one (read by range).  The watermark is set past the
  * committed memory, so the slices are the least the plan cuts (64K rows,
- * four of 250k); with the room the box has, one pass. */
+ * four of 250k; 128 rows a partition, eight of a million rows in 1024
+ * partitions); with the room the box has, one pass, and one pass too when
+ * the room is the pools the workers emptied in the runs before. */
 static test_result_t test_radix_slices(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
@@ -5850,7 +5852,7 @@ static test_result_t test_radix_slices(void) {
         ray_heap_set_anon_watermark(saved);
         TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
         TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_RADIX] == 1, "case %zu sliced not radix", c);
-        TEST_ASSERT_FMT(st.radix_slices >= 2 && st.radix_slices <= 64, "case %zu slices %u", c, st.radix_slices);
+        TEST_ASSERT_FMT(st.radix_slices == 4, "case %zu slices %u", c, st.radix_slices);
         TEST_ASSERT_FMT(cp_ser_eq(base, r), "case %zu differs", c);
         ray_release(r); ray_release(base);
     }
@@ -5865,11 +5867,55 @@ static test_result_t test_radix_slices(void) {
     TEST_ASSERT_NOT_NULL(chk); TEST_ASSERT_FALSE(RAY_IS_ERR(chk));
     TEST_ASSERT_EQ_I(chk->i64, 1);
     ray_release(chk);
+    /* A million rows make 1024 partitions: a slice keeps at least 128 rows
+     * a partition (131072, eight slices), not the 64K floor alone (16). */
+    ray_t* big = ray_eval_str(
+        "(set rs_mi (til 1000000)) "
+        "(set rs_m (table [a b v] (list (% (* rs_mi 7919) 700000) (as 'I32 (% rs_mi 3)) "
+        "(as 'I16 (% rs_mi 5)))))");
+    TEST_ASSERT_NOT_NULL(big); TEST_ASSERT_FALSE(RAY_IS_ERR(big)); ray_release(big);
+    const char* mq = "(select {from:rs_m by:[a b] n:(count b) sv:(sum v)})";
+    agg_route_reset();
+    ray_t* mbase = ray_eval_str(mq);
+    agg_route_stats_t mst = agg_route_stats();
+    TEST_ASSERT_NOT_NULL(mbase); TEST_ASSERT_FALSE(RAY_IS_ERR(mbase));
+    TEST_ASSERT_FMT(mst.routes[AGG_ROUTE_V2_RADIX] == 1 && mst.radix_slices == 0,
+                    "million rows: radix %llu slices %u",
+                    (unsigned long long)mst.routes[AGG_ROUTE_V2_RADIX], mst.radix_slices);
+    ray_heap_set_anon_watermark(1);
+    agg_route_reset();
+    ray_t* mr = ray_eval_str(mq);
+    mst = agg_route_stats();
+    ray_heap_set_anon_watermark(saved);
+    TEST_ASSERT_NOT_NULL(mr); TEST_ASSERT_FALSE(RAY_IS_ERR(mr));
+    TEST_ASSERT_FMT(mst.routes[AGG_ROUTE_V2_RADIX] == 1, "million rows sliced not radix");
+    TEST_ASSERT_FMT(mst.radix_slices == 8, "million rows: slices %u", mst.radix_slices);
+    TEST_ASSERT_FMT(cp_ser_eq(mbase, mr), "million rows differ");
+    ray_release(mr); ray_release(mbase);
+    /* The groups of the runs above were freed into the pool workers'
+     * heaps, whose emptied pools stay mapped and counted.  The workers
+     * cannot give them back inside the dispatch that allocates the groups
+     * again; the slice plan gives them back first (ray_heap_make_room): with
+     * the watermark just over the committed memory, what it frees holds
+     * the 250k rows' one pass. */
+    ray_heap_gc();
+    int64_t before = ray_heap_anon_committed();
+    ray_heap_set_anon_watermark(before + 1);
+    agg_route_reset();
+    ray_t* wr = ray_eval_str(shapes[0]);
+    agg_route_stats_t wst = agg_route_stats();
+    ray_heap_set_anon_watermark(saved);
+    TEST_ASSERT_NOT_NULL(wr); TEST_ASSERT_FALSE(RAY_IS_ERR(wr));
+    TEST_ASSERT_FMT(wst.routes[AGG_ROUTE_V2_RADIX] == 1, "emptied pools: not radix");
+    TEST_ASSERT_FMT(wst.radix_slices == 0, "emptied pools: slices %u (committed %lld before)",
+                    wst.radix_slices, (long long)before);
+    ray_release(wr);
     char cleanup[256];
     snprintf(cleanup, sizeof cleanup,
              "(set rs_0 0) (set rs_2 0) (.sys.exec \"rm -rf %s\")", dir);
     ray_release(ray_eval_str(cleanup));
-    ray_release(ray_eval_str("(set rs_i 0) (set rs_a 0) (set rs_t 0) (set rs_n 0) (set rs_g 0)"));
+    ray_release(ray_eval_str("(set rs_i 0) (set rs_a 0) (set rs_t 0) (set rs_n 0) (set rs_g 0) "
+                             "(set rs_mi 0) (set rs_m 0)"));
     ray_agg_tablestack = true;
     agg_test_no_wide_dense(false);
     PASS();

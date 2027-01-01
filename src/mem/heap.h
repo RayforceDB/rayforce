@@ -605,6 +605,14 @@ int64_t ray_heap_mem_budget(void);
  * committing more (free blocks in its anonymous pools, the direct-block
  * cache): what a working-set planner adds back to the watermark's room. */
 int64_t ray_heap_anon_reusable(void);
+/* Give back the empty anonymous memory an allocation of `bytes` would
+ * need under the watermark, as a block that large takes it before it
+ * spills: the direct cache, this thread's empty anonymous pools, then the
+ * parked pool workers' when they are this thread's to work on.  For a
+ * planner sizing work the workers allocate for, which cannot take the
+ * workers' pools back from inside the dispatch.  Returns whether `bytes`
+ * still crosses the watermark. */
+bool    ray_heap_make_room(int64_t bytes);
 /* Release every block held by the direct-allocation reuse cache back to
  * the kernel (their committed-RAM accounting drops with them).  The cache
  * self-drains under watermark pressure; this is for tests and explicit
