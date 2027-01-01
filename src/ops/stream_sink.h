@@ -91,6 +91,10 @@ int64_t ray_stream_test_sink_room_get(void);
  * the watermark). */
 void ray_stream_test_memo_room(int64_t bytes);
 int64_t ray_stream_test_memo_room_get(void);
+/* Test hook: the room under the watermark a streamed select sizes itself
+ * by, with no chunk size set (0: the heap's). */
+void ray_stream_test_room(int64_t bytes);
+int64_t ray_stream_test_room_get(void);
 /* Test hook: the selects that streamed so far (counted at success). */
 uint64_t ray_stream_test_runs(void);
 void ray_stream_test_note_run(void);

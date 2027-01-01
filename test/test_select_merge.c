@@ -230,6 +230,7 @@ static void stream_teardown(void) {
     ray_stream_test_max_groups(0);
     ray_stream_test_sink_room(0);
     ray_stream_test_memo_room(0);
+    ray_stream_test_room(0);
     teardown();
 }
 
@@ -496,7 +497,75 @@ static test_result_t test_select_stream_direct(void) {
     _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
     test_result_t res = stream_cases_ref(queries, streams, sizeof(queries) / sizeof(queries[0]), direct_ref);
     if (res.status != TEST_PASS) return res;
+    /* a local of the code around the select: an atom in the where:, one of
+     * a column's name read by a key, an aggregate or a nested select's
+     * output, as written (the chunk selects take no local) */
+    static const char* const locals[][2] = {
+        { "(do (let thr 40) (select {from: G by: {dk: (% k 3)} c: (count u) where: (> u thr) asc: dk}))",
+          "(do (let thr 40) (select {from: (do G) by: {dk: (% k 3)} c: (count u) where: (> u thr) asc: dk}))" },
+        { "(do (let u 2) (select {from: G by: {dk: (% k 3)} c: (count u) d: (count (distinct v)) asc: dk}))",
+          "(do (let u 2) (select {from: (do G) by: {dk: (% k 3)} c: (count u) d: (count (distinct v)) asc: dk}))" },
+        { "(do (let k 0) (select {from: G by: {kk: k hh: (% u 3)} c: (count u) asc: [kk hh]}))",
+          "(do (let k 0) (select {from: (do G) by: {kk: k hh: (% u 3)} c: (count u) asc: [kk hh]}))" },
+        { "(do (let u 2) (select {from: (select {from: G m: u}) by: m c: (count m) asc: m}))",
+          "(do (let u 2) (select {from: (do (select {from: (do G) m: u})) by: m c: (count m) asc: m}))" },
+    };
+    for (size_t i = 0; i < sizeof(locals) / sizeof(locals[0]); i++) {
+        ray_t* want = ray_eval_str(locals[i][1]);
+        char want_msg[512] = {0};
+        if (want && RAY_IS_ERR(want) && ray_error_msg()) snprintf(want_msg, sizeof(want_msg), "%s", ray_error_msg());
+        uint64_t runs0 = ray_stream_test_runs();
+        ray_t* got = ray_eval_str(locals[i][0]);
+        char got_msg[512] = {0};
+        if (got && RAY_IS_ERR(got) && ray_error_msg()) snprintf(got_msg, sizeof(got_msg), "%s", ray_error_msg());
+        TEST_ASSERT_FMT(ray_stream_test_runs() == runs0, "local case %zu streamed", i);
+        TEST_ASSERT_FMT(got && want && RAY_IS_ERR(got) == RAY_IS_ERR(want), "local case %zu: %s / %s", i,
+                        got_msg, want_msg);
+        if (RAY_IS_ERR(got)) {
+            TEST_ASSERT_FMT(!strcmp(got_msg, want_msg), "local case %zu: %s / %s", i, got_msg, want_msg);
+        } else {
+            ray_t* a = ray_ser(got), *b = ray_ser(want);
+            TEST_ASSERT(a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b), "local serialization");
+            TEST_ASSERT_FMT(a->len == b->len && !memcmp(ray_data(a), ray_data(b), a->len), "local case %zu", i);
+            drop(a); drop(b);
+        }
+        drop(got); drop(want);
+    }
     PASS();
+}
+
+/* A direct select streams only where the select as written would cross
+ * the room: its where: over every row (a byte a row, lowered), then its
+ * computed keys over the rows the where: keeps (a sample's share; a text
+ * `if` key a byte a row, any other 8).  No chunk size, a room of 4 MB over
+ * 2.2M rows: each streamed or not, its answer the one as written. */
+static test_result_t test_select_stream_room(void) {
+    ray_t* r = ray_eval_str("(do (set j (til 2200000)) (set R (table [k u] (list (% j 7) (% (* j 13) 50021)))) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "room fixture"); drop(r);
+    static const char* const queries[] = {
+        /* a computed key, 8 bytes a row: 17.6 MB */
+        "{from: R by: {m: (% k 3)} c: (count u) asc: m}",
+        /* under a where: that keeps next to no row: its 2.2 MB */
+        "{from: R by: {m: (% k 3)} c: (count u) where: (== u 7) asc: m}",
+        /* under a where: that keeps every row */
+        "{from: R by: {m: (% k 3)} c: (count u) where: (>= u 0) asc: m}",
+        /* under a where: that keeps an eighth of the rows: their keys' 2.3
+         * MB and its own 2.2 MB */
+        "{from: R by: {m: (% k 3)} c: (count u) where: (< u 6500) asc: m}",
+        /* a where: that raises: as written */
+        "{from: R by: {m: (% k 3)} c: (count u) where: (> (+ u \"a\") 0) asc: m}",
+        /* a text key: a byte a row, 2.2 MB */
+        "{from: R by: {m: (if (> u 5) \"big\" \"small\")} c: (count u) asc: m}",
+    };
+    static const bool streams[] = { true, false, true, true, false, false };
+    _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
+    ray_stream_test_chunk_rows(0);
+    ray_stream_test_room(INT64_C(4) << 20);
+    test_result_t res = stream_cases_ref(queries, streams, sizeof(queries) / sizeof(queries[0]), direct_ref);
+    ray_stream_test_room(0);
+    r = ray_eval_str("(do (set j 0) (set R 0) 0)");
+    drop(r);
+    return res;
 }
 
 /* Each query streamed with its count distincts spilling (the spill file
@@ -849,6 +918,7 @@ const test_entry_t select_merge_entries[] = {
     {"select_merge/review", test_select_merge_review, setup, teardown},
     {"select_merge/stream_group", test_select_stream_group, setup, stream_teardown},
     {"select_merge/stream_direct", test_select_stream_direct, setup, stream_teardown},
+    {"select_merge/stream_room", test_select_stream_room, setup, stream_teardown},
     {"select_merge/stream_spill", test_select_stream_spill, setup, stream_spill_teardown},
     {"select_merge/stream_memo", test_select_stream_memo, setup, stream_spill_teardown},
     {NULL, NULL, NULL, NULL},
