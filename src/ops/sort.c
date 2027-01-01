@@ -26,6 +26,7 @@
 #include "ops/ops.h"
 #include "ops/idxop.h"
 #include "mem/sys.h"
+#include "table/domain.h"   /* raw symfile access for SYM ranks */
 #include "ops/colgather.h"   /* generation-2 top-K gathers */
 #include "ops/rowsel.h"      /* exec_sort_head_sel: the winners' rowsel */
 #include "io/parquet.h"       /* ray_parquet_source_table */
@@ -1062,16 +1063,16 @@ void radix_encode_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
             break;
         }
         case RAY_SYM: {
-            const uint32_t* rank = c->enum_rank;
+            const ray_sym_rank_t* rank = c->enum_rank;
             if (c->desc) {
                 for (int64_t i = start; i < end; i++) {
                     uint32_t raw = (uint32_t)ray_read_sym(c->data, i, c->type, c->col_attrs);
-                    c->keys[i] = ~(uint64_t)rank[raw];
+                    c->keys[i] = ~(uint64_t)ray_sym_rank_of(rank, raw);
                 }
             } else {
                 for (int64_t i = start; i < end; i++) {
                     uint32_t raw = (uint32_t)ray_read_sym(c->data, i, c->type, c->col_attrs);
-                    c->keys[i] = (uint64_t)rank[raw];
+                    c->keys[i] = (uint64_t)ray_sym_rank_of(rank, raw);
                 }
             }
             break;
@@ -1148,7 +1149,7 @@ void radix_encode_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
                 int64_t val;
                 if (c->enum_ranks[k]) {
                     uint32_t raw = (uint32_t)ray_read_sym(ray_data(col), i, col->type, col->attrs);
-                    val = (int64_t)c->enum_ranks[k][raw];
+                    val = (int64_t)ray_sym_rank_of(c->enum_ranks[k], raw);
                 } else if (col->type == RAY_I64 || col->type == RAY_TIMESPAN || col->type == RAY_TIMESTAMP) {
                     val = ((const int64_t*)ray_data(col))[i];
                 } else if (col->type == RAY_F64) {
@@ -1244,19 +1245,35 @@ static inline uint64_t strkey_load_part(const char* src, int64_t len, int offset
     return strkey_lex_u64(raw);
 }
 
+/* Where a record's string lives: the descriptors of a STR column (record
+ * row = row of the column), or explicit (pointer, length) pairs (record
+ * row = index into them; the SYM rank builder's present symbols). */
+typedef struct {
+    const ray_str_t*   elems;
+    const char*        pool;
+    const char* const* ptrs;   /* non-NULL: explicit strings */
+    const uint32_t*    lens;
+} strsort_src_t;
+
+static inline const char* strsrc_str(const strsort_src_t* s, uint32_t row,
+                                     int64_t* len) {
+    if (s->ptrs) { *len = s->lens[row]; return s->ptrs[row]; }
+    const ray_str_t* e = &s->elems[row];
+    *len = e->len;
+    return e->len ? ray_str_t_ptr(e, s->pool) : NULL;
+}
+
 /* Full-depth comparator.  Fast path: the packed parts.  Tail fallback:
  * only fires if both records have len > parts*8 and their packed
  * prefixes are equal — touches pool memory via ray_str_t_cmp only
  * at the base case, never during the radix partitioning loop. */
 /* String order only (no row tie-break): 0 means the two strings are equal. */
 static int strkey_cmp_full(const ray_strkey_t* a, const ray_strkey_t* b,
-                           int parts,
-                           const ray_str_t* elems, const char* pool);
+                           int parts, const strsort_src_t* src);
 
 static int strkey_cmp(const ray_strkey_t* a, const ray_strkey_t* b,
-                      int parts,
-                      const ray_str_t* elems, const char* pool) {
-    int r = strkey_cmp_full(a, b, parts, elems, pool);
+                      int parts, const strsort_src_t* src) {
+    int r = strkey_cmp_full(a, b, parts, src);
     if (r != 0) return r;
     /* Equal strings: order by source row so every comparison sort below
      * is stable, whatever the in-place radix passes did to the bucket. */
@@ -1264,8 +1281,7 @@ static int strkey_cmp(const ray_strkey_t* a, const ray_strkey_t* b,
 }
 
 static int strkey_cmp_full(const ray_strkey_t* a, const ray_strkey_t* b,
-                           int parts,
-                           const ray_str_t* elems, const char* pool) {
+                           int parts, const strsort_src_t* src) {
     for (int p = 0; p < parts; p++) {
         if (a->parts[p] < b->parts[p]) return -1;
         if (a->parts[p] > b->parts[p]) return  1;
@@ -1279,12 +1295,11 @@ static int strkey_cmp_full(const ray_strkey_t* a, const ray_strkey_t* b,
         return (int)a->len - (int)b->len;
     }
     /* Tail comparison on bytes [parts_bytes, len). */
-    const ray_str_t* sa = &elems[a->row];
-    const ray_str_t* sb = &elems[b->row];
-    const char* pa = ray_str_t_ptr(sa, pool);
-    const char* pb = ray_str_t_ptr(sb, pool);
-    int64_t la = (int64_t)sa->len - parts_bytes; if (la < 0) la = 0;
-    int64_t lb = (int64_t)sb->len - parts_bytes; if (lb < 0) lb = 0;
+    int64_t fa, fb;
+    const char* pa = strsrc_str(src, a->row, &fa);
+    const char* pb = strsrc_str(src, b->row, &fb);
+    int64_t la = fa - parts_bytes; if (la < 0) la = 0;
+    int64_t lb = fb - parts_bytes; if (lb < 0) lb = 0;
     int64_t m = la < lb ? la : lb;
     int r = m ? memcmp(pa + parts_bytes, pb + parts_bytes, (size_t)m) : 0;
     if (r != 0) return r;
@@ -1292,11 +1307,11 @@ static int strkey_cmp_full(const ray_strkey_t* a, const ray_strkey_t* b,
 }
 
 static void strkey_insertion_sort(ray_strkey_t* a, int64_t n, int parts,
-                                   const ray_str_t* elems, const char* pool) {
+                                   const strsort_src_t* src) {
     for (int64_t i = 1; i < n; i++) {
         ray_strkey_t cur = a[i];
         int64_t j = i - 1;
-        while (j >= 0 && strkey_cmp(&a[j], &cur, parts, elems, pool) > 0) {
+        while (j >= 0 && strkey_cmp(&a[j], &cur, parts, src) > 0) {
             a[j + 1] = a[j];
             j--;
         }
@@ -1381,17 +1396,6 @@ static void strsort_emit_fn(void* vctx, uint32_t wid, int64_t s, int64_t e) {
     for (int64_t i = s; i < e; i++) c->out[i] = (int64_t)c->keys[i].row;
 }
 
-/* Packed-key lexicographic compare.  Fast path for run-detection and
- * insertion sort at the radix base case.  No pool access. */
-static inline int strkey_cmp_packed(const ray_strkey_t* a,
-                                    const ray_strkey_t* b, int parts) {
-    for (int p = 0; p < parts; p++) {
-        if (a->parts[p] < b->parts[p]) return -1;
-        if (a->parts[p] > b->parts[p]) return  1;
-    }
-    return (int)a->len - (int)b->len;
-}
-
 /* Sequential run detection over packed keys, with early abort.
  * For random data the first inversion appears within a few elements
  * and the scan exits in O(1).  For fully sorted data it does one
@@ -1410,16 +1414,24 @@ static int strsort_detect_runs(const ray_strkey_t* keys, int64_t n,
     if (n < 2) return 0;
     bool asc = true, desc = true;
     for (int64_t i = 1; i < n; i++) {
-        int r = strkey_cmp_packed(&keys[i - 1], &keys[i], parts);
+        const ray_strkey_t* a = &keys[i - 1];
+        const ray_strkey_t* b = &keys[i];
+        int r = 0;
+        for (int p = 0; p < parts && r == 0; p++)
+            r = (a->parts[p] > b->parts[p]) - (a->parts[p] < b->parts[p]);
         if (r == 0) {
-            if ((int64_t)keys[i - 1].len > parts_bytes ||
-                (int64_t)keys[i].len     > parts_bytes) {
-                /* Tail bytes unresolved — fall through to the real sort. */
+            /* The packed prefixes tie.  If either string runs past them,
+             * its tail decides — a length comparison would order
+             * "<32 bytes>zz" before "<32 bytes>aaa" — so the pair is
+             * unresolved: fall through to the real sort. */
+            if ((int64_t)a->len > parts_bytes || (int64_t)b->len > parts_bytes)
                 return 0;
-            }
-            /* Both fully fit in the packed prefix and their parts tie
-             * → the strings are equal in the sorted order, which is
-             * compatible with both ascending and descending runs. */
+            /* Both fit: the zero-padded prefixes tie, so the shorter one is
+             * the smaller; equal lengths are equal strings, compatible with
+             * both ascending and descending runs. */
+            r = (a->len > b->len) - (a->len < b->len);
+        }
+        if (r == 0) {
         } else if (r > 0) {
             asc = false;
         } else {
@@ -1443,6 +1455,8 @@ typedef struct {
     uint32_t            n_tasks;
     uint32_t*           hist;     /* [n_tasks × 256] */
     int64_t*            offsets;  /* [n_tasks × 256] */
+    int                 bp;       /* byte position partitioned on */
+    int                 parts_bytes;   /* the packed window (lcp pass) */
 } strsort_top_ctx_t;
 
 static void strsort_top_hist_fn(void* vctx, uint32_t wid,
@@ -1459,7 +1473,7 @@ static void strsort_top_hist_fn(void* vctx, uint32_t wid,
     if (lo >= hi) return;
     const ray_strkey_t* src = c->src;
     for (int64_t i = lo; i < hi; i++) {
-        h[strkey_byte_at(&src[i], 0)]++;
+        h[strkey_byte_at(&src[i], c->bp)]++;
     }
 }
 
@@ -1477,7 +1491,7 @@ static void strsort_top_scatter_fn(void* vctx, uint32_t wid,
     const ray_strkey_t* src = c->src;
     ray_strkey_t* dst = c->dst;
     for (int64_t i = lo; i < hi; i++) {
-        uint8_t b = strkey_byte_at(&src[i], 0);
+        uint8_t b = strkey_byte_at(&src[i], c->bp);
         dst[off[b]++] = src[i];
     }
 }
@@ -1490,17 +1504,16 @@ typedef struct {
     const int64_t*   counts;
     int              parts_bytes;
     int64_t          base_offset;
-    const ray_str_t* elems;
-    const char*      pool;
+    const strsort_src_t* src;
     int              parts;
     int              start_bp;  /* byte position to begin radix within bucket */
+    const int64_t*   bps;       /* non-NULL: per bucket, instead of start_bp */
 } strsort_bucket_ctx_t;
 
 static void strsort_aflag(ray_strkey_t* keys, ray_strkey_t* scratch,
                           int64_t n, int bp,
                           int parts_bytes, int64_t base_offset,
-                          const ray_str_t* elems, const char* pool,
-                          int parts);
+                          const strsort_src_t* src, int parts);
 
 static void strsort_bucket_fn(void* vctx, uint32_t wid, int64_t s, int64_t e) {
     (void)wid;
@@ -1508,9 +1521,9 @@ static void strsort_bucket_fn(void* vctx, uint32_t wid, int64_t s, int64_t e) {
     for (int64_t b = s; b < e; b++) {
         int64_t cnt = c->counts[b];
         if (cnt <= 1) continue;
-        strsort_aflag(c->keys + c->starts[b], c->scratch + c->starts[b], cnt, c->start_bp,
-                      c->parts_bytes, c->base_offset,
-                      c->elems, c->pool, c->parts);
+        int bp = c->bps ? (int)c->bps[b] : c->start_bp;
+        strsort_aflag(c->keys + c->starts[b], c->scratch + c->starts[b], cnt, bp,
+                      c->parts_bytes, c->base_offset, c->src, c->parts);
     }
 }
 
@@ -1580,8 +1593,7 @@ static void strkey_qsort_by_len(ray_strkey_t* a, int64_t lo, int64_t hi) {
  * so the caller can just stop recursing. */
 static bool strsort_repack_window(ray_strkey_t* keys, int64_t n,
                                    int64_t base_offset,
-                                   const ray_str_t* elems, const char* pool,
-                                   int parts) {
+                                   const strsort_src_t* src, int parts) {
     bool any_tail = false;
     /* Track min/max len alongside the repack so we can skip the
      * finalize-by-len step when every string in the bucket has the
@@ -1590,16 +1602,16 @@ static bool strsort_repack_window(ray_strkey_t* keys, int64_t n,
     uint32_t min_len = UINT32_MAX;
     uint32_t max_len = 0;
     for (int64_t i = 0; i < n; i++) {
-        const ray_str_t* s = &elems[keys[i].row];
-        int64_t len = s->len;
+        int64_t len;
+        const char* sp = strsrc_str(src, keys[i].row, &len);
         if (len > base_offset) any_tail = true;
         if ((uint32_t)len < min_len) min_len = (uint32_t)len;
         if ((uint32_t)len > max_len) max_len = (uint32_t)len;
-        const char* src = len > 0 ? ray_str_t_ptr(s, pool) : NULL;
+        if (len <= 0) sp = NULL;
         for (int p = 0; p < parts; p++) {
             int64_t off = base_offset + (int64_t)p * 8;
-            keys[i].parts[p] = (src && len > off)
-                ? strkey_load_part(src, len, (int)off)
+            keys[i].parts[p] = (sp && len > off)
+                ? strkey_load_part(sp, len, (int)off)
                 : 0;
         }
     }
@@ -1628,8 +1640,7 @@ static bool strsort_repack_window(ray_strkey_t* keys, int64_t n,
 static void strsort_aflag(ray_strkey_t* keys, ray_strkey_t* scratch,
                           int64_t n, int bp,
                           int parts_bytes, int64_t base_offset,
-                          const ray_str_t* elems, const char* pool,
-                          int parts) {
+                          const strsort_src_t* src, int parts) {
     /* Tail-recursive inline loop on the largest bucket to bound stack
      * depth independent of n. */
     for (;;) {
@@ -1639,7 +1650,7 @@ static void strsort_aflag(ray_strkey_t* keys, ray_strkey_t* scratch,
              * strkey_cmp walks the original string bytes past the
              * current window when necessary, so long tails are fine
              * at this size. */
-            strkey_insertion_sort(keys, n, parts, elems, pool);
+            strkey_insertion_sort(keys, n, parts, src);
             return;
         }
         if (bp >= parts_bytes) {
@@ -1648,8 +1659,7 @@ static void strsort_aflag(ray_strkey_t* keys, ray_strkey_t* scratch,
              * restart the radix — keeps total work linear in string
              * bytes, never quadratic. */
             int64_t next_offset = base_offset + parts_bytes;
-            if (!strsort_repack_window(keys, n, next_offset,
-                                        elems, pool, parts)) {
+            if (!strsort_repack_window(keys, n, next_offset, src, parts)) {
                 /* Every record's string ends at or before next_offset;
                  * they are all equal from here on, order preserved. */
                 return;
@@ -1715,7 +1725,7 @@ static void strsort_aflag(ray_strkey_t* keys, ray_strkey_t* scratch,
             int64_t cnt = counts[b];
             if (cnt > 1) {
                 strsort_aflag(keys + starts[b], scratch + starts[b], cnt, bp + 1,
-                              parts_bytes, base_offset, elems, pool, parts);
+                              parts_bytes, base_offset, src, parts);
             }
         }
         keys += starts[big_b];
@@ -1723,6 +1733,276 @@ static void strsort_aflag(ray_strkey_t* keys, ray_strkey_t* scratch,
         n = big_cnt;
         bp++;
     }
+}
+
+typedef struct { int64_t start, count, bp; } strsort_leaf_t;
+
+static bool strsort_leaf_push(strsort_leaf_t** a, ray_t** hdr, int64_t* n,
+                              int64_t* cap, strsort_leaf_t x) {
+    if (*n == *cap) {
+        ray_t* nh = NULL;
+        strsort_leaf_t* na = (strsort_leaf_t*)scratch_alloc(&nh,
+                                 (size_t)*cap * 2 * sizeof(strsort_leaf_t));
+        if (!na) return false;
+        memcpy(na, *a, (size_t)*n * sizeof(strsort_leaf_t));
+        scratch_free(*hdr);
+        *a = na; *hdr = nh; *cap *= 2;
+    }
+    (*a)[(*n)++] = x;
+    return true;
+}
+
+static int strsort_leaf_bigger(const void* pa, const void* pb) {
+    const strsort_leaf_t* a = (const strsort_leaf_t*)pa;
+    const strsort_leaf_t* b = (const strsort_leaf_t*)pb;
+    return (a->count < b->count) - (a->count > b->count);
+}
+
+typedef struct {
+    const ray_strkey_t* src;
+    ray_strkey_t*       dst;
+} strsort_copy_ctx_t;
+
+static void strsort_copy_fn(void* vctx, uint32_t wid, int64_t s, int64_t e) {
+    (void)wid;
+    strsort_copy_ctx_t* c = (strsort_copy_ctx_t*)vctx;
+    memcpy(c->dst + s, c->src + s, (size_t)(e - s) * sizeof(ray_strkey_t));
+}
+
+/* The bytes every record of c->src[0..n) shares with the first, from c->bp
+ * on (bytes before c->bp are already known equal): per task into lcp[t]. */
+static void strsort_lcp_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid; (void)end;
+    strsort_top_ctx_t* c = (strsort_top_ctx_t*)vctx;
+    int64_t task = start;
+    int64_t chunk = (c->n + c->n_tasks - 1) / c->n_tasks;
+    int64_t lo = task * chunk, hi = lo + chunk;
+    if (hi > c->n) hi = c->n;
+    int lim = c->parts_bytes;
+    const ray_strkey_t* f = &c->src[0];
+    for (int64_t i = lo; i < hi && lim > c->bp; i++) {
+        for (int p = c->bp / 8; p * 8 < lim; p++) {
+            uint64_t x = c->src[i].parts[p] ^ f->parts[p];
+            if (x) {
+                int l = p * 8 + __builtin_clzll(x) / 8;
+                if (l < lim) lim = l;
+                break;
+            }
+        }
+    }
+    c->offsets[task * 256] = lim;
+}
+
+/* Partition c->src[0..n) stably on byte c->bp into c->dst, in parallel
+ * (per-task histograms, prefix sum, scatter); bucket b's records land at
+ * starts[b], counts[b] of them.  copy_back: dst is only scratch — the
+ * partitioned records are copied back into src, and records that all
+ * share the byte are not moved at all.  False when the query was
+ * cancelled: a cancelled pool skips dispatches, so the per-task results
+ * read here were never written. */
+static bool strsort_split(ray_pool_t* pool, strsort_top_ctx_t* c, bool copy_back,
+                          int64_t* starts, int64_t* counts) {
+    uint32_t n_tasks = c->n_tasks;
+    if (copy_back) {
+        /* skip the bytes the whole range shares in one pass, not one
+         * histogram per byte */
+        ray_pool_dispatch_n(pool, strsort_lcp_fn, c, n_tasks);
+        if (pool_cancelled(pool)) return false;
+        int lim = c->parts_bytes;
+        for (uint32_t t = 0; t < n_tasks; t++)
+            if (c->offsets[t * 256] < lim) lim = (int)c->offsets[t * 256];
+        if (lim > c->bp) c->bp = lim;
+        if (c->bp >= c->parts_bytes) {
+            /* the whole window shared: the leaf repacks the next one */
+            for (int b = 0; b < 256; b++) { starts[b] = 0; counts[b] = 0; }
+            counts[0] = c->n;
+            return true;
+        }
+    }
+    ray_pool_dispatch_n(pool, strsort_top_hist_fn, c, n_tasks);
+    if (pool_cancelled(pool)) return false;
+    /* Offsets: earlier buckets, then earlier tasks within the bucket. */
+    int64_t sum = 0;
+    int used = 0;
+    for (int b = 0; b < 256; b++) {
+        starts[b] = sum;
+        int64_t bc = 0;
+        for (uint32_t t = 0; t < n_tasks; t++) {
+            c->offsets[t * 256 + b] = sum + bc;
+            bc += c->hist[t * 256 + b];
+        }
+        counts[b] = bc;
+        sum += bc;
+        used += bc > 0;
+    }
+    if (copy_back && used <= 1) return true;
+    ray_pool_dispatch_n(pool, strsort_top_scatter_fn, c, n_tasks);
+    if (pool_cancelled(pool)) return false;
+    if (copy_back) {
+        strsort_copy_ctx_t cc = { .src = c->dst, .dst = (ray_strkey_t*)c->src };
+        ray_pool_dispatch(pool, strsort_copy_fn, &cc, c->n);
+        if (pool_cancelled(pool)) return false;
+    }
+    return true;
+}
+
+/* Sort keys[0..n) ascending and stably (equal strings keep their record
+ * order).  With a pool: a parallel byte-0 partition (per-task histograms,
+ * prefix sum, scatter into a second buffer), then the 256 buckets sorted
+ * in parallel; without: one sequential American-Flag pass.  Returns where
+ * the sorted records landed (keys or the second buffer, whose header goes
+ * to *tmp_hdr_out for the caller to free), NULL on OOM or when the query
+ * was cancelled (pool_cancelled tells which; nothing is left to free). */
+static ray_strkey_t* strsort_run(ray_strkey_t* keys, int64_t n, int parts,
+                                 const strsort_src_t* src, ray_pool_t* pool_p,
+                                 ray_t** tmp_hdr_out) {
+    int parts_bytes = parts * 8;
+    ray_t* tmp_hdr = NULL;
+    *tmp_hdr_out = NULL;
+    /* One buffer of n records: the stable-scatter scratch when sequential,
+     * or the top-level scatter target when parallel — after which the
+     * drained source doubles as the scratch. */
+    ray_strkey_t* tmp = (ray_strkey_t*)scratch_alloc(&tmp_hdr,
+                            (size_t)n * sizeof(ray_strkey_t));
+    if (!tmp) return NULL;
+    *tmp_hdr_out = tmp_hdr;
+    if (!pool_p || parts_bytes == 0) {
+        strsort_aflag(keys, tmp, n, /*bp=*/0, parts_bytes,
+                      /*base_offset=*/0, src, parts);
+        return keys;
+    }
+    uint32_t n_tasks = ray_pool_total_workers(pool_p);
+    if (n_tasks < 1) n_tasks = 1;
+
+    ray_t* hist_hdr = NULL;
+    ray_t* off_hdr  = NULL;
+    uint32_t* hist = (uint32_t*)scratch_alloc(&hist_hdr,
+                        (size_t)n_tasks * 256 * sizeof(uint32_t));
+    int64_t*  off  = (int64_t*)scratch_alloc(&off_hdr,
+                        (size_t)n_tasks * 256 * sizeof(int64_t));
+    if (!hist || !off) {
+        scratch_free(hist_hdr); scratch_free(off_hdr);
+        strsort_aflag(keys, tmp, n, /*bp=*/0, parts_bytes,
+                      /*base_offset=*/0, src, parts);
+        return keys;
+    }
+    strsort_top_ctx_t tctx = {
+        .src = keys, .dst = tmp, .n = n,
+        .n_tasks = n_tasks, .hist = hist, .offsets = off, .bp = 0,
+        .parts_bytes = parts_bytes,
+    };
+    int64_t bucket_counts[256];
+    int64_t bucket_starts[256];
+    if (!strsort_split(pool_p, &tctx, 0, bucket_starts, bucket_counts)) {
+        scratch_free(hist_hdr); scratch_free(off_hdr);
+        scratch_free(tmp_hdr); *tmp_hdr_out = NULL;
+        return NULL;
+    }
+
+    /* The records now sit in tmp, partitioned by byte 0; keys is free and
+     * becomes the scratch.  A bucket holding more than one task's share of
+     * the records would leave the other workers idle while one sorts it
+     * (strings with a common head: one leading letter, a shared word, a
+     * two-byte UTF-8 lead byte), so such a bucket is partitioned again, in
+     * parallel, on its next byte (skipping bytes all its records share),
+     * until its parts are within a share or the packed window ends.  The
+     * remaining buckets are sorted one task each, largest first. */
+    int64_t share = n / n_tasks;
+    ray_t *lv_hdr = NULL, *nx_hdr = NULL, *lf_hdr = NULL;
+    int64_t lv_cap = 256, nx_cap = 256, lf_cap = 256, n_lv = 0, n_lf = 0;
+    strsort_leaf_t* lv = (strsort_leaf_t*)scratch_alloc(&lv_hdr, (size_t)lv_cap * sizeof(strsort_leaf_t));
+    strsort_leaf_t* nx = (strsort_leaf_t*)scratch_alloc(&nx_hdr, (size_t)nx_cap * sizeof(strsort_leaf_t));
+    strsort_leaf_t* lf = (strsort_leaf_t*)scratch_alloc(&lf_hdr, (size_t)lf_cap * sizeof(strsort_leaf_t));
+    bool ok = lv && nx && lf;
+    bool cancelled = false;
+    for (int b = 0; ok && b < 256; b++)
+        if (bucket_counts[b] > 1)
+            lv[n_lv++] = (strsort_leaf_t){ bucket_starts[b], bucket_counts[b], 1 };
+    while (ok && n_lv > 0) {
+        int64_t n_nx = 0;
+        for (int64_t i = 0; ok && i < n_lv; i++) {
+            strsort_leaf_t x = lv[i];
+            bool big = x.count > share && x.bp < parts_bytes &&
+                       ray_pool_par_dispatch_ok(pool_p, x.count, RAY_PARALLEL_THRESHOLD);
+            if (!big) {
+                ok = strsort_leaf_push(&lf, &lf_hdr, &n_lf, &lf_cap, x);
+                continue;
+            }
+            strsort_top_ctx_t sc = {
+                .src = tmp + x.start, .dst = keys + x.start, .n = x.count,
+                .n_tasks = n_tasks, .hist = hist, .offsets = off, .bp = (int)x.bp,
+                .parts_bytes = parts_bytes,
+            };
+            int64_t cs[256], cc[256];
+            if (!strsort_split(pool_p, &sc, 1, cs, cc)) {   /* may advance sc.bp */
+                cancelled = true;
+                ok = false;
+                break;
+            }
+            for (int b = 0; ok && b < 256; b++)
+                if (cc[b] > 1)
+                    ok = strsort_leaf_push(&nx, &nx_hdr, &n_nx, &nx_cap,
+                        (strsort_leaf_t){ x.start + cs[b], cc[b], sc.bp + 1 });
+        }
+        strsort_leaf_t* t = lv; lv = nx; nx = t;
+        ray_t* th = lv_hdr; lv_hdr = nx_hdr; nx_hdr = th;
+        int64_t tc = lv_cap; lv_cap = nx_cap; nx_cap = tc;
+        n_lv = n_nx;
+    }
+    scratch_free(lv_hdr);
+    scratch_free(nx_hdr);
+    scratch_free(hist_hdr);
+    scratch_free(off_hdr);
+    if (cancelled) {
+        scratch_free(lf_hdr);
+        scratch_free(tmp_hdr); *tmp_hdr_out = NULL;
+        return NULL;
+    }
+    if (!ok) {
+        /* bookkeeping OOM: whatever is partitioned stays in tmp, in order of
+         * its leading bytes; one sequential pass finishes it */
+        scratch_free(lf_hdr);
+        strsort_aflag(tmp, keys, n, /*bp=*/0, parts_bytes,
+                      /*base_offset=*/0, src, parts);
+        return tmp;
+    }
+    qsort(lf, (size_t)n_lf, sizeof(strsort_leaf_t), strsort_leaf_bigger);
+
+    /* Sort the leaves in parallel.  keys (the scatter target, copied back)
+     * is their scratch. */
+    ray_t* la_hdr = NULL;
+    int64_t* la = (int64_t*)scratch_alloc(&la_hdr, (size_t)(n_lf ? n_lf : 1) * 3 * sizeof(int64_t));
+    if (!la) {
+        scratch_free(lf_hdr);
+        strsort_aflag(tmp, keys, n, /*bp=*/0, parts_bytes,
+                      /*base_offset=*/0, src, parts);
+        return tmp;
+    }
+    for (int64_t i = 0; i < n_lf; i++) {
+        la[i] = lf[i].start;
+        la[n_lf + i] = lf[i].count;
+        la[2 * n_lf + i] = lf[i].bp;
+    }
+    scratch_free(lf_hdr);
+    strsort_bucket_ctx_t bctx = {
+        .keys        = tmp,
+        .scratch     = keys,
+        .starts      = la,
+        .counts      = la + n_lf,
+        .bps         = la + 2 * n_lf,
+        .parts_bytes = parts_bytes,
+        .base_offset = 0,
+        .src         = src,
+        .parts       = parts,
+    };
+    if (n_lf > 0)
+        ray_pool_dispatch_n(pool_p, strsort_bucket_fn, &bctx, (uint32_t)n_lf);
+    scratch_free(la_hdr);
+    if (pool_cancelled(pool_p)) {
+        scratch_free(tmp_hdr); *tmp_hdr_out = NULL;
+        return NULL;
+    }
+    return tmp;
 }
 
 /* Emit `keys` (ascending, stable) into `out` in DESCENDING order while
@@ -1837,98 +2117,13 @@ static bool sort_str_msd_inplace(int64_t* sorted_idx, int64_t nrows,
                 strsort_emit_desc_stable(sorted_idx, keys, n_live, parts, elems, pool);
             }
         } else {
-            /* --- Top-level byte-0 partition. ---
-             * When parallel: per-task histograms, prefix-sum, parallel
-             * scatter into a second contiguous buffer, pointer-swap
-             * so `keys` holds the partitioned records.  When sequential:
-             * single-pass American-Flag in-place swap loop. */
+            /* --- Top-level byte-0 partition, then per-bucket MSD. --- */
+            strsort_src_t src = { .elems = elems, .pool = pool };
             ray_t* tmp_hdr = NULL;
-            ray_strkey_t* keys_sorted = keys;  /* where the final data lands */
-            /* One buffer of n_live records: the stable-scatter scratch when
-             * sequential, or the top-level scatter target when parallel —
-             * after which the drained source doubles as the scratch. */
-            ray_strkey_t* tmp = (ray_strkey_t*)scratch_alloc(&tmp_hdr,
-                                    (size_t)n_live * sizeof(ray_strkey_t));
-            if (!tmp) { scratch_free(keys_hdr); return false; }
-            if (!go_parallel || parts_bytes == 0) {
-                strsort_aflag(keys, tmp, n_live, /*bp=*/0, parts_bytes,
-                              /*base_offset=*/0, elems, pool, parts);
-            } else {
-                {
-                    uint32_t n_tasks = ray_pool_total_workers(pool_p);
-                    if (n_tasks < 1) n_tasks = 1;
-
-                    ray_t* hist_hdr = NULL;
-                    ray_t* off_hdr  = NULL;
-                    uint32_t* hist = (uint32_t*)scratch_alloc(&hist_hdr,
-                                        (size_t)n_tasks * 256 * sizeof(uint32_t));
-                    int64_t*  off  = (int64_t*)scratch_alloc(&off_hdr,
-                                        (size_t)n_tasks * 256 * sizeof(int64_t));
-                    if (!hist || !off) {
-                        /* Free only the hist/off scratch we own here; tmp_hdr
-                         * belongs to the outer cleanup block (line below) and
-                         * MUST NOT be freed twice. */
-                        scratch_free(hist_hdr); scratch_free(off_hdr);
-                        strsort_aflag(keys, tmp, n_live, /*bp=*/0, parts_bytes,
-                                      /*base_offset=*/0, elems, pool, parts);
-                    } else {
-                        strsort_top_ctx_t tctx = {
-                            .src = keys, .dst = tmp, .n = n_live,
-                            .n_tasks = n_tasks, .hist = hist, .offsets = off,
-                        };
-
-                        /* Pass 1: parallel histogram. */
-                        ray_pool_dispatch_n(pool_p, strsort_top_hist_fn,
-                                            &tctx, n_tasks);
-
-                        /* Pass 2: sequential prefix-sum.  For each bucket
-                         * b, the starting offset is the sum of all counts
-                         * in earlier buckets plus all counts in earlier
-                         * tasks for this bucket. */
-                        int64_t bucket_counts[256];
-                        int64_t bucket_starts[256];
-                        int64_t sum = 0;
-                        for (int b = 0; b < 256; b++) {
-                            bucket_starts[b] = sum;
-                            int64_t bc = 0;
-                            for (uint32_t t = 0; t < n_tasks; t++) {
-                                off[t * 256 + b] = sum + bc;
-                                bc += hist[t * 256 + b];
-                            }
-                            bucket_counts[b] = bc;
-                            sum += bc;
-                        }
-
-                        /* Pass 3: parallel scatter into tmp. */
-                        ray_pool_dispatch_n(pool_p, strsort_top_scatter_fn,
-                                            &tctx, n_tasks);
-
-                        /* tmp now holds the records partitioned by byte 0. */
-                        scratch_free(hist_hdr);
-                        scratch_free(off_hdr);
-
-                        /* Pass 4: parallel per-bucket recursive sort. */
-                        /* keys (the scatter source) is free now: it becomes
-                         * the per-bucket scratch of the recursive passes. */
-                        strsort_bucket_ctx_t bctx = {
-                            .keys        = tmp,
-                            .scratch     = keys,
-                            .starts      = bucket_starts,
-                            .counts      = bucket_counts,
-                            .parts_bytes = parts_bytes,
-                            .base_offset = 0,
-                            .elems       = elems,
-                            .pool        = pool,
-                            .parts       = parts,
-                            .start_bp    = 1,
-                        };
-                        ray_pool_dispatch_n(pool_p, strsort_bucket_fn,
-                                            &bctx, 256);
-
-                        keys_sorted = tmp;
-                    }
-                }
-            }
+            ray_strkey_t* keys_sorted = strsort_run(keys, n_live, parts, &src,
+                                                    go_parallel ? pool_p : NULL,
+                                                    &tmp_hdr);
+            if (!keys_sorted) { scratch_free(keys_hdr); return false; }
 
             /* A cancel skips the scatter: the records hold no row. */
             if (pool_cancelled(pool_p)) {
@@ -1969,10 +2164,36 @@ static bool sort_str_msd_inplace(int64_t* sorted_idx, int64_t nrows,
     return true;
 }
 
-/* Build SYM rank mapping: intern_id → sorted rank by string value.
- * Caller must scratch_free(*hdr_out) when done.
- * Returns pointer to rank array of size (max_id + 1), or NULL on error. */
-/* Parallel max_id scan context */
+/* ---- SYM lexical ranks ----------------------------------------------------
+ *
+ * A SYM key sorts by its symbols' strings, so every radix path needs each
+ * cell's rank in string order.  The ids are positions in the column's
+ * domain, which for a stored table is the whole shared vocabulary of the
+ * database (tens of millions of entries for a URL-like column), while one
+ * sort usually holds a small part of it.  Only the ids the column holds
+ * are ranked:
+ *
+ *   1. max id (parallel), and a presence bitmap over 0..max marked from
+ *      the rows (parallel, one atomic OR per first sighting of a word bit);
+ *   2. per 64-id word, the present ids below it (chunked parallel prefix)
+ *      and the present ids in id order;
+ *   3. their strings, read straight from the symfile mapping
+ *      (ray_sym_domain_raw_str: no atom is created or kept; a compressed
+ *      symfile's entries are decoded into one buffer), runtime-domain and
+ *      appended positions from their existing atoms;
+ *   4. a stable parallel MSD sort of those strings (the RAY_STR machinery:
+ *      packed big-endian prefixes, byte radix, tail compare on the bytes),
+ *      the position among the present ids breaking ties — i.e. the id, as
+ *      the old whole-vocabulary merge sort did;
+ *   5. rank[position] = place in that order.
+ *
+ * A cell's rank is then rank[present ids below its word + popcount of its
+ * word below it] (ray_sym_rank_of).  When the ids up to the column's
+ * largest are few against its rows (SYMRANK_ROWS_PER_ID) the marking pass
+ * is skipped and all of them are ranked: rank is then indexed by id.  Memory: 16 bytes per 64 vocabulary
+ * ids (blk), 4 bytes per present id (rank), the temporaries per present id
+ * (strings 12 bytes, keys 2 x 48 bytes) and the bitmap; no per-row array. */
+
 typedef struct {
     const void* data;
     int8_t      type;
@@ -1991,21 +2212,228 @@ static void enum_max_fn(void* arg, uint32_t wid,
     c->pw_max[wid] = local_max;
 }
 
-uint32_t* build_enum_rank(ray_t* col, int64_t nrows, ray_t** hdr_out) {
+typedef struct {
+    const void*         data;
+    int8_t              type;
+    uint8_t             attrs;
+    _Atomic(uint64_t)*  bits;
+} symrank_mark_ctx_t;
+
+static void symrank_mark_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    symrank_mark_ctx_t* c = (symrank_mark_ctx_t*)arg;
+    _Atomic(uint64_t)* bits = c->bits;
+    for (int64_t i = start; i < end; i++) {
+        uint32_t v = (uint32_t)ray_read_sym(c->data, i, c->type, c->attrs);
+        uint64_t m = 1ULL << (v & 63);
+        /* Read first: a repeated id costs a shared load, not a contended
+         * read-modify-write of its word. */
+        if (!(atomic_load_explicit(&bits[v >> 6], memory_order_relaxed) & m))
+            atomic_fetch_or_explicit(&bits[v >> 6], m, memory_order_relaxed);
+    }
+}
+
+/* Words [t*chunk, (t+1)*chunk) per task t: count the present ids, then
+ * write each word's base and the ids in order. */
+typedef struct {
+    const uint64_t* bits;
+    int64_t         n_words;
+    int64_t         chunk;
+    int64_t*        base;     /* per task: present ids before its words */
+    uint64_t*       blk;      /* out: [bits, base] per word */
+    uint32_t*       ids;      /* out: the present ids ascending */
+} symrank_words_ctx_t;
+
+static void symrank_count_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    symrank_words_ctx_t* c = (symrank_words_ctx_t*)arg;
+    int64_t lo = t * c->chunk, hi = lo + c->chunk;
+    if (hi > c->n_words) hi = c->n_words;
+    int64_t n = 0;
+    for (int64_t w = lo; w < hi; w++) n += __builtin_popcountll(c->bits[w]);
+    c->base[t] = n;
+}
+
+static void symrank_fill_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    symrank_words_ctx_t* c = (symrank_words_ctx_t*)arg;
+    int64_t lo = t * c->chunk, hi = lo + c->chunk;
+    if (hi > c->n_words) hi = c->n_words;
+    uint64_t pos = (uint64_t)c->base[t];
+    for (int64_t w = lo; w < hi; w++) {
+        uint64_t b = c->bits[w];
+        c->blk[2 * w] = b;
+        c->blk[2 * w + 1] = pos;
+        while (b) {
+            c->ids[pos++] = (uint32_t)(w * 64 + __builtin_ctzll(b));
+            b &= b - 1;
+        }
+    }
+}
+
+/* The strings of the present ids, P[t*chunk, (t+1)*chunk) per task t. */
+typedef struct {
+    const uint32_t*       ids;
+    int64_t               n;
+    int64_t               chunk;
+    struct ray_sym_domain_s* dom;
+    bool                  runtime;
+    bool                  raw_ok;
+    ray_sym_domain_raw_t  raw;
+    const char**          ptrs;
+    uint32_t*             lens;
+    int64_t*              zbytes;   /* per task: bytes of compressed entries (+8 each) */
+    uint32_t*             maxlen;   /* per task */
+    char*                 zbuf;     /* the decoded compressed entries */
+} symrank_str_ctx_t;
+
+static inline bool symrank_is_z(const symrank_str_ctx_t* c, uint32_t id) {
+    return c->raw_ok && c->raw.z && (int64_t)id < c->raw.count;
+}
+
+static void symrank_str_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    symrank_str_ctx_t* c = (symrank_str_ctx_t*)arg;
+    int64_t lo = t * c->chunk, hi = lo + c->chunk;
+    if (hi > c->n) hi = c->n;
+    int64_t zb = 0;
+    uint32_t mx = 0;
+    if (c->runtime) {
+        /* The global table: its atoms exist (or are its own lazy loads);
+         * a block of ids per lock. */
+        int64_t qid[256];
+        ray_t*  qs[256];
+        for (int64_t j0 = lo; j0 < hi; j0 += 256) {
+            int64_t m = hi - j0 < 256 ? hi - j0 : 256;
+            for (int64_t q = 0; q < m; q++) qid[q] = c->ids[j0 + q];
+            ray_sym_str_batch(qid, m, qs);
+            for (int64_t q = 0; q < m; q++) {
+                ray_t* sa = qs[q];
+                c->ptrs[j0 + q] = sa ? ray_str_ptr(sa) : NULL;
+                c->lens[j0 + q] = sa ? (uint32_t)ray_str_len(sa) : 0;
+                if (c->lens[j0 + q] > mx) mx = c->lens[j0 + q];
+            }
+        }
+    } else {
+        for (int64_t j = lo; j < hi; j++) {
+            uint32_t id = c->ids[j];
+            const char* p = NULL;
+            uint32_t l = 0;
+            if (c->raw_ok && (int64_t)id < c->raw.count) {
+                if (c->raw.z) {
+                    l = (uint32_t)ray_sym_domain_raw_len(&c->raw, id);
+                    zb += (int64_t)l + 8;
+                } else {
+                    size_t sl = 0;
+                    p = ray_sym_domain_raw_str(&c->raw, id, &sl);
+                    l = (uint32_t)sl;
+                }
+            } else {
+                /* Positions appended after the file prefix: their atoms
+                 * were published at append and are only read here. */
+                ray_t* sa = ray_sym_domain_str(c->dom, (int64_t)id);
+                if (sa) { p = ray_str_ptr(sa); l = (uint32_t)ray_str_len(sa); }
+            }
+            c->ptrs[j] = p;
+            c->lens[j] = l;
+            if (l > mx) mx = l;
+        }
+    }
+    c->zbytes[t] = zb;
+    c->maxlen[t] = mx;
+}
+
+/* Compressed symfile: decode task t's entries into zbuf from its base
+ * (zbytes, now prefix sums).  Each entry gets its length + 8 bytes: the
+ * decoder may write 8 bytes past the string. */
+static void symrank_unz_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    symrank_str_ctx_t* c = (symrank_str_ctx_t*)arg;
+    int64_t lo = t * c->chunk, hi = lo + c->chunk;
+    if (hi > c->n) hi = c->n;
+    char* out = c->zbuf + c->zbytes[t];
+    for (int64_t j = lo; j < hi; j++) {
+        uint32_t id = c->ids[j];
+        if (!symrank_is_z(c, id)) continue;
+        ray_sym_domain_raw_decode(&c->raw, id, out);
+        c->ptrs[j] = out;
+        out += (size_t)c->lens[j] + 8;
+    }
+}
+
+typedef struct {
+    ray_strkey_t*        out;
+    const char* const*   ptrs;
+    const uint32_t*      lens;
+    int                  parts;
+} symrank_keys_ctx_t;
+
+static void symrank_keys_fn(void* arg, uint32_t wid, int64_t s, int64_t e) {
+    (void)wid;
+    symrank_keys_ctx_t* c = (symrank_keys_ctx_t*)arg;
+    for (int64_t j = s; j < e; j++) {
+        int64_t len = c->lens[j];
+        const char* src = len ? c->ptrs[j] : NULL;
+        c->out[j].row = (uint32_t)j;
+        c->out[j].len = (uint32_t)len;
+        for (int p = 0; p < RAY_STRSORT_KEY_PARTS_MAX; p++)
+            c->out[j].parts[p] = (p < c->parts && src)
+                ? strkey_load_part(src, len, p * 8) : 0;
+    }
+}
+
+typedef struct {
+    const ray_strkey_t* sorted;
+    uint32_t*           rank;
+} symrank_place_ctx_t;
+
+static void symrank_place_fn(void* arg, uint32_t wid, int64_t s, int64_t e) {
+    (void)wid;
+    symrank_place_ctx_t* c = (symrank_place_ctx_t*)arg;
+    for (int64_t r = s; r < e; r++) c->rank[c->sorted[r].row] = (uint32_t)r;
+}
+
+/* Run fn over [0, n) — pooled when worth it, else inline. */
+static inline void symrank_range(ray_pool_t* pool, bool par, ray_pool_fn fn,
+                                 void* ctx, int64_t n) {
+    if (par) ray_pool_dispatch(pool, fn, ctx, n);
+    else fn(ctx, 0, 0, n);
+}
+/* Run fn over tasks 0..n_tasks-1 (range [t, t+1)). */
+static inline void symrank_tasks(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
+                                 uint32_t n_tasks) {
+    if (n_tasks > 1) ray_pool_dispatch_n(pool, fn, ctx, n_tasks);
+    else fn(ctx, 0, 0, 1);
+}
+
+/* Marking costs a pass over the rows; skipping it means ranking every id
+ * up to the column's largest, present or not.  Measured (release, 16
+ * threads, 30M-row columns): the mark pass 0.53 ns a row, ranking 93-103 ns
+ * an id (resolve + key + sort + place, 300k and 3M ids) — about 190 rows
+ * per id.  So every id is ranked, unmarked, when the ids up to the largest
+ * cost no more than the pass over the rows they save. */
+#define SYMRANK_ROWS_PER_ID 190
+const ray_sym_rank_t* build_sym_rank(ray_t* col, int64_t nrows, ray_t** hdr_out) {
     *hdr_out = NULL;
     const void* data = ray_data(col);
     int8_t type = col->type;
     uint8_t attrs = col->attrs;
-
-    /* Find max intern ID (parallel for large columns) */
-    uint32_t max_id = 0;
     ray_pool_t* pool = ray_pool_get();
-    if (pool && nrows > 100000) {
-        uint32_t nw = ray_pool_total_workers(pool);
+    uint32_t nw = pool ? ray_pool_total_workers(pool) : 1;
+    if (nw < 1) nw = 1;
+    bool row_par = ray_pool_par_dispatch_ok(pool, nrows, RAY_PARALLEL_THRESHOLD);
+
+    /* 1. Max id, then the presence bitmap. */
+    uint32_t max_id = 0;
+    if (row_par) {
         uint32_t pw_max[nw];
         memset(pw_max, 0, nw * sizeof(uint32_t));
         enum_max_ctx_t ectx = { .data = data, .type = type, .attrs = attrs, .pw_max = pw_max };
         ray_pool_dispatch(pool, enum_max_fn, &ectx, nrows);
+        /* A cancelled query's pool skips dispatches: every per-task result
+         * the main thread reads below is checked for that first, and no
+         * size is taken from a result that was not written. */
+        if (pool_cancelled(pool)) return NULL;
         for (uint32_t w = 0; w < nw; w++)
             if (pw_max[w] > max_id) max_id = pw_max[w];
     } else {
@@ -2014,100 +2442,168 @@ uint32_t* build_enum_rank(ray_t* col, int64_t nrows, ray_t** hdr_out) {
             if (v > max_id) max_id = v;
         }
     }
+    if (max_id >= UINT32_MAX - 1) return NULL;
+    int64_t n_words = ((int64_t)max_id + 64) / 64;
 
-    if (max_id >= UINT32_MAX - 1) { *hdr_out = NULL; return NULL; }
-    uint32_t n_ids = max_id + 1;
-    uint64_t row_count = nrows > 0 ? (uint64_t)nrows : 0;
-    uint64_t dense_budget = row_count > UINT64_MAX / 8u
-                          ? UINT64_MAX
-                          : row_count * 8u;
-    if ((uint64_t)n_ids > 65536u && (uint64_t)n_ids > dense_budget)
+    bool full = (int64_t)max_id + 1 <= nrows / SYMRANK_ROWS_PER_ID;
+    ray_t* bits_hdr = NULL;
+    uint64_t* bits = (uint64_t*)scratch_calloc(&bits_hdr, (size_t)n_words * sizeof(uint64_t));
+    if (!bits) return NULL;
+    if (full) {
+        for (int64_t w = 0; w < n_words; w++) bits[w] = ~0ULL;
+        if ((max_id + 1) & 63) bits[n_words - 1] = (1ULL << ((max_id + 1) & 63)) - 1;
+    } else {
+        symrank_mark_ctx_t mctx = { .data = data, .type = type, .attrs = attrs,
+                                    .bits = (_Atomic(uint64_t)*)bits };
+        symrank_range(pool, row_par, symrank_mark_fn, &mctx, nrows);
+    }
+
+    /* 2. Bases per word and the present ids, in word chunks. */
+    uint32_t wt = ray_pool_par_dispatch_ok(pool, n_words * 64, RAY_PARALLEL_THRESHOLD) ? nw : 1;
+    int64_t wchunk = (n_words + wt - 1) / wt;
+    ray_t* base_hdr = NULL;
+    int64_t* wbase = (int64_t*)scratch_alloc(&base_hdr, (size_t)wt * sizeof(int64_t));
+    if (!wbase) { scratch_free(bits_hdr); return NULL; }
+    symrank_words_ctx_t wctx = { .bits = bits, .n_words = n_words, .chunk = wchunk,
+                                 .base = wbase };
+    symrank_tasks(pool, symrank_count_fn, &wctx, wt);
+    if (pool_cancelled(pool)) { scratch_free(base_hdr); scratch_free(bits_hdr); return NULL; }
+    int64_t n_present = 0;
+    for (uint32_t t = 0; t < wt; t++) {
+        int64_t c = wbase[t];
+        wbase[t] = n_present;
+        n_present += c;
+    }
+
+    /* The result: header, blk, rank — one block, one header to free. */
+    size_t off_blk = (sizeof(ray_sym_rank_t) + 15) & ~(size_t)15;
+    size_t off_rank = off_blk + (size_t)n_words * 2 * sizeof(uint64_t);
+    size_t total = off_rank + (size_t)(n_present ? n_present : 1) * sizeof(uint32_t);
+    ray_t* res_hdr = NULL;
+    char* res = (char*)scratch_alloc(&res_hdr, total);
+    ray_t* ids_hdr = NULL;
+    uint32_t* ids = (uint32_t*)scratch_alloc(&ids_hdr,
+                        (size_t)(n_present ? n_present : 1) * sizeof(uint32_t));
+    if (!res || !ids) {
+        scratch_free(res_hdr); scratch_free(ids_hdr);
+        scratch_free(base_hdr); scratch_free(bits_hdr);
         return NULL;
-
-    /* Arena for temporaries (ids, ptrs, lens, tmp) — single reset at end */
-    ray_scratch_arena_t arena;
-    ray_scratch_arena_init(&arena);
-
-    /* Allocate array of intern IDs to sort */
-    uint32_t* ids = (uint32_t*)ray_scratch_arena_push(&arena,
-                        (size_t)n_ids * sizeof(uint32_t));
-    if (!ids) { ray_scratch_arena_reset(&arena); *hdr_out = NULL; return NULL; }
-    for (uint32_t i = 0; i < n_ids; i++) ids[i] = i;
-
-    /* Pre-cache raw string pointers and lengths for fast comparison */
-    const char** ptrs = (const char**)ray_scratch_arena_push(&arena,
-                             (size_t)n_ids * sizeof(const char*));
-    uint32_t* lens = (uint32_t*)ray_scratch_arena_push(&arena,
-                         (size_t)n_ids * sizeof(uint32_t));
-    if (!ptrs || !lens) {
-        ray_scratch_arena_reset(&arena); *hdr_out = NULL; return NULL;
     }
-    /* The ids being ranked are CELL DATA of `col`: resolve each through
-     * the COLUMN's domain (sym-domain Phase 2).  Every consumer of the
-     * rank LUT (radix encodes in sort.c/window.c) keeps reading raw
-     * cell ids — only the id→string source changes.  Runtime singleton
-     * delegates to ray_sym_str: exact no-op pre-flip. */
+    ray_sym_rank_t* r = (ray_sym_rank_t*)res;
+    uint64_t* blk = (uint64_t*)(res + off_blk);
+    uint32_t* rank = (uint32_t*)(res + off_rank);
+    r->blk = blk;
+    r->rank = rank;
+    r->n = (uint32_t)n_present;
+    r->full = full;
+    wctx.blk = blk;
+    wctx.ids = ids;
+    symrank_tasks(pool, symrank_fill_fn, &wctx, wt);
+    /* A FILE dictionary: the pages of the entries read below, when they are
+     * mostly not in the page cache, are read now in parallel large requests
+     * instead of one fault at a time. */
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
-    for (uint32_t i = 0; i < n_ids; i++) {
-        ray_t* s = ray_sym_domain_str(dom, (int64_t)i);
-        if (s) {
-            ptrs[i] = ray_str_ptr(s);
-            lens[i] = (uint32_t)ray_str_len(s);
-        } else {
-            ptrs[i] = NULL;
-            lens[i] = 0;
-        }
+    bool runtime = dom == ray_sym_runtime_domain();
+    ray_sym_domain_raw_t raw;
+    bool raw_ok = !runtime && ray_sym_domain_raw_pin(dom, &raw);
+    if (raw_ok && !pool_cancelled(pool))
+        ray_sym_domain_raw_want_marked(&raw, bits, n_words * 64);
+    scratch_free(base_hdr);
+    scratch_free(bits_hdr);
+    if (pool_cancelled(pool)) {
+        scratch_free(ids_hdr); scratch_free(res_hdr);
+        return NULL;
     }
 
-    /* Merge sort intern IDs by full string comparison.  For ≤100K SYM
-     * values this completes in <1ms and correctly handles strings that
-     * share long common prefixes (e.g. "id000000001"–"id000099999"). */
-    {
-        uint32_t* tmp = (uint32_t*)ray_scratch_arena_push(&arena,
-                             (size_t)n_ids * sizeof(uint32_t));
-        if (!tmp) { ray_scratch_arena_reset(&arena);
-                    *hdr_out = NULL; return NULL; }
+    /* 3. The strings of the present ids. */
+    uint32_t st = ray_pool_par_dispatch_ok(pool, n_present, RAY_PARALLEL_THRESHOLD) ? nw : 1;
+    int64_t schunk = (n_present + st - 1) / st;
+    if (schunk < 1) schunk = 1;
+    ray_t *ptrs_hdr = NULL, *lens_hdr = NULL, *tstat_hdr = NULL;
+    const char** ptrs = (const char**)scratch_alloc(&ptrs_hdr,
+                            (size_t)(n_present ? n_present : 1) * sizeof(char*));
+    uint32_t* lens = (uint32_t*)scratch_alloc(&lens_hdr,
+                            (size_t)(n_present ? n_present : 1) * sizeof(uint32_t));
+    int64_t* zbytes = (int64_t*)scratch_alloc(&tstat_hdr,
+                            (size_t)st * (sizeof(int64_t) + sizeof(uint32_t)));
+    if (!ptrs || !lens || !zbytes) {
+        scratch_free(ptrs_hdr); scratch_free(lens_hdr); scratch_free(tstat_hdr);
+        scratch_free(ids_hdr); scratch_free(res_hdr);
+        return NULL;
+    }
+    symrank_str_ctx_t sctx = {
+        .ids = ids, .n = n_present, .chunk = schunk, .dom = dom,
+        .runtime = runtime, .raw_ok = raw_ok,
+        .ptrs = ptrs, .lens = lens, .zbytes = zbytes,
+        .maxlen = (uint32_t*)(zbytes + st),
+    };
+    if (raw_ok) sctx.raw = raw;
+    symrank_tasks(pool, symrank_str_fn, &sctx, st);
+    if (pool_cancelled(pool)) {
+        scratch_free(ptrs_hdr); scratch_free(lens_hdr); scratch_free(tstat_hdr);
+        scratch_free(ids_hdr); scratch_free(res_hdr);
+        return NULL;
+    }
+    int64_t zsum = 0;
+    uint32_t maxlen = 0;
+    for (uint32_t t = 0; t < st; t++) {
+        int64_t z = zbytes[t];
+        zbytes[t] = zsum;
+        zsum += z;
+        if (sctx.maxlen[t] > maxlen) maxlen = sctx.maxlen[t];
+    }
+    ray_t* zbuf_hdr = NULL;
+    if (zsum > 0) {
+        sctx.zbuf = (char*)scratch_alloc(&zbuf_hdr, (size_t)zsum);
+        if (!sctx.zbuf) {
+            scratch_free(ptrs_hdr); scratch_free(lens_hdr); scratch_free(tstat_hdr);
+            scratch_free(ids_hdr); scratch_free(res_hdr);
+            return NULL;
+        }
+        symrank_tasks(pool, symrank_unz_fn, &sctx, st);
+    }
+    scratch_free(tstat_hdr);
+    scratch_free(ids_hdr);
 
-        /* Bottom-up merge sort */
-        for (uint32_t width = 1; width < n_ids; width *= 2) {
-            for (uint32_t i = 0; i < n_ids; i += 2 * width) {
-                uint32_t lo = i;
-                uint32_t mid = lo + width;
-                if (mid > n_ids) mid = n_ids;
-                uint32_t hi = lo + 2 * width;
-                if (hi > n_ids) hi = n_ids;
-                /* Merge ids[lo..mid) and ids[mid..hi) into tmp[lo..hi) */
-                uint32_t a = lo, b = mid, k = lo;
-                while (a < mid && b < hi) {
-                    uint32_t ia = ids[a], ib = ids[b];
-                    uint32_t la = lens[ia], lb = lens[ib];
-                    uint32_t ml = la < lb ? la : lb;
-                    int cmp = 0;
-                    if (ml > 0) cmp = memcmp(ptrs[ia], ptrs[ib], ml);
-                    if (cmp == 0) cmp = (la > lb) - (la < lb);
-                    if (cmp <= 0) tmp[k++] = ids[a++];
-                    else          tmp[k++] = ids[b++];
-                }
-                while (a < mid) tmp[k++] = ids[a++];
-                while (b < hi)  tmp[k++] = ids[b++];
+    /* 4. Sort the present ids' strings; ties keep id order. */
+    bool ok = true;
+    if (n_present > 0) {
+        int parts = (int)(((int64_t)maxlen + 7) / 8);
+        if (parts < 1) parts = 1;
+        if (parts > RAY_STRSORT_KEY_PARTS_MAX) parts = RAY_STRSORT_KEY_PARTS_MAX;
+        bool par = st > 1;
+        ray_t* keys_hdr = NULL;
+        ray_strkey_t* keys = (ray_strkey_t*)scratch_alloc(&keys_hdr,
+                                (size_t)n_present * sizeof(ray_strkey_t));
+        if (!keys) ok = false;
+        else {
+            symrank_keys_ctx_t kctx = { .out = keys, .ptrs = ptrs, .lens = lens,
+                                        .parts = parts };
+            symrank_range(pool, par, symrank_keys_fn, &kctx, n_present);
+            strsort_src_t src = { .ptrs = ptrs, .lens = lens };
+            ray_t* tmp_hdr = NULL;
+            ray_strkey_t* sorted = keys;
+            if (pool_cancelled(pool))   /* the keys (and the decoded strings) were not all made */
+                sorted = NULL;
+            else if (strsort_detect_runs(keys, n_present, parts, parts * 8) != 1)
+                sorted = strsort_run(keys, n_present, parts, &src,
+                                     par ? pool : NULL, &tmp_hdr);
+            if (!sorted) ok = false;
+            else {
+                /* 5. rank[position] = place in string order. */
+                symrank_place_ctx_t pctx = { .sorted = sorted, .rank = rank };
+                symrank_range(pool, par, symrank_place_fn, &pctx, n_present);
             }
-            /* Swap ids and tmp */
-            uint32_t* s = ids; ids = tmp; tmp = s;
+            scratch_free(tmp_hdr);
+            scratch_free(keys_hdr);
         }
     }
-
-    /* Build rank[intern_id] = sorted position (output — not arena'd) */
-    ray_t* rank_hdr;
-    uint32_t* rank = (uint32_t*)scratch_calloc(&rank_hdr,
-                        (size_t)n_ids * sizeof(uint32_t));
-    if (!rank) { ray_scratch_arena_reset(&arena); *hdr_out = NULL; return NULL; }
-
-    for (uint32_t i = 0; i < n_ids; i++)
-        rank[ids[i]] = i;
-
-    ray_scratch_arena_reset(&arena);  /* free all temporaries at once */
-    *hdr_out = rank_hdr;
-    return rank;
+    scratch_free(zbuf_hdr);
+    scratch_free(ptrs_hdr);
+    scratch_free(lens_hdr);
+    if (!ok || pool_cancelled(pool)) { scratch_free(res_hdr); return NULL; }
+    *hdr_out = res_hdr;
+    return r;
 }
 
 /* Insertion sort for small arrays — used as base case for merge sort */
@@ -2198,6 +2694,86 @@ void sort_merge_fn(void* arg, uint32_t worker_id, int64_t start, int64_t end) {
     }
 }
 
+/* One merge round as merge paths: the output is cut into equal segments,
+ * several per worker, and each segment finds where it starts in its pair of
+ * runs by a binary search (the co-rank), so the last rounds -- one or two
+ * pairs over every row -- run on every worker instead of one.  The merge is
+ * the stable one of merge_runs: on equal rows the left run's row first. */
+typedef struct {
+    const sort_cmp_ctx_t* cmp;
+    const int64_t*        src;
+    int64_t*              dst;
+    int64_t               n;
+    int64_t               run;
+    int64_t               seg;
+} merge_path_ctx_t;
+
+/* How many of the first d merged rows of L[0..nl) and R[0..nr) come from L. */
+static int64_t merge_corank(const sort_cmp_ctx_t* cmp, const int64_t* L, int64_t nl,
+                            const int64_t* R, int64_t nr, int64_t d) {
+    int64_t lo = d > nr ? d - nr : 0;
+    int64_t hi = d < nl ? d : nl;
+    while (lo < hi) {
+        int64_t i = lo + (hi - lo) / 2;
+        int64_t j = d - i;
+        /* L[i] precedes R[j-1]: more than i rows of L lie in the first d */
+        if (j > 0 && sort_cmp(cmp, L[i], R[j - 1]) <= 0) lo = i + 1;
+        else hi = i;
+    }
+    return lo;
+}
+
+static void merge_path_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    merge_path_ctx_t* c = (merge_path_ctx_t*)arg;
+    int64_t a = t * c->seg, b = a + c->seg;
+    if (b > c->n) b = c->n;
+    while (a < b) {
+        int64_t lo = a / (2 * c->run) * (2 * c->run);
+        int64_t mid = lo + c->run, hi = lo + 2 * c->run;
+        if (mid > c->n) mid = c->n;
+        if (hi > c->n) hi = c->n;
+        int64_t e = b < hi ? b : hi;
+        if (mid >= hi) {
+            memcpy(c->dst + a, c->src + a, (size_t)(e - a) * sizeof(int64_t));
+            a = e;
+            continue;
+        }
+        const int64_t* L = c->src + lo;
+        const int64_t* R = c->src + mid;
+        int64_t nl = mid - lo, nr = hi - mid;
+        int64_t i = merge_corank(c->cmp, L, nl, R, nr, a - lo);
+        int64_t j = (a - lo) - i;
+        int64_t* out = c->dst + a;
+        for (int64_t k = a; k < e; k++) {
+            if (j >= nr || (i < nl && sort_cmp(c->cmp, L[i], R[j]) <= 0))
+                *out++ = L[i++];
+            else
+                *out++ = R[j++];
+        }
+        a = e;
+    }
+}
+
+void sort_merge_pass(ray_pool_t* pool, const sort_cmp_ctx_t* cmp,
+                     const int64_t* src, int64_t* dst, int64_t nrows, int64_t run_size) {
+    uint32_t nw = pool ? ray_pool_total_workers(pool) : 1;
+    if (!pool || nw < 2) {
+        sort_merge_ctx_t mctx = {
+            .cmp_ctx = cmp, .src = src, .dst = dst,
+            .nrows = nrows, .run_size = run_size,
+        };
+        sort_merge_fn(&mctx, 0, 0, (nrows + 2 * run_size - 1) / (2 * run_size));
+        return;
+    }
+    uint32_t n_tasks = nw * 4;
+    merge_path_ctx_t mc = {
+        .cmp = cmp, .src = src, .dst = dst, .n = nrows, .run = run_size,
+        .seg = (nrows + n_tasks - 1) / n_tasks,
+    };
+    ray_pool_dispatch_n(pool, merge_path_fn, &mc, n_tasks);
+}
+
 /* --------------------------------------------------------------------------
  * Parallel multi-key min/max prescan for composite radix sort.
  * Each worker scans all n_keys columns over its row range, then the main
@@ -2221,10 +2797,10 @@ void mk_prescan_fn(void* arg, uint32_t wid,
             const void* cdata = ray_data(col);
             int8_t ctype = col->type;
             uint8_t cattrs = col->attrs;
-            const uint32_t* ranks = c->enum_ranks[k];
+            const ray_sym_rank_t* ranks = c->enum_ranks[k];
             for (int64_t i = start; i < end; i++) {
                 uint32_t raw = (uint32_t)ray_read_sym(cdata, i, ctype, cattrs);
-                int64_t v = (int64_t)ranks[raw];
+                int64_t v = (int64_t)ray_sym_rank_of(ranks, raw);
                 if (v < kmin) kmin = v;
                 if (v > kmax) kmax = v;
             }
@@ -2326,6 +2902,337 @@ static void radix_decode_into(void* dst, int8_t type, const uint64_t* sorted_key
     }
 }
 
+/* ---- Rank-then-compose (multi-key sorts whose composite overflows) ----
+ *
+ * A key is either written into the composite as it is (its value less its
+ * minimum, as the direct composite does) or replaced by its dense rank: a
+ * single-key sort of it, then a rank per row that grows where the sorted
+ * order sees the next distinct value.  Only as many keys are ranked as the
+ * 64 bits need, the widest first: each costs a full sort of its own. */
+
+/* A key the composite may hold as it is: an integer-family value, whose null
+ * sentinel is its type's smallest value (first ascending, last descending, as
+ * the comparator's default places a null), or a SYM key through its lexical
+ * ranks.  A float key is always ranked: the comparator ties -0.0 with 0.0. */
+static inline bool rc_raw_type(int8_t t) {
+    return t == RAY_I64 || t == RAY_TIMESTAMP || t == RAY_I32 || t == RAY_DATE ||
+           t == RAY_TIME || t == RAY_I16 || t == RAY_BOOL || t == RAY_U8 ||
+           RAY_IS_SYM(t);
+}
+
+static inline int64_t rc_raw_val(ray_t* col, int64_t i, const ray_sym_rank_t* sr) {
+    if (sr)
+        return (int64_t)ray_sym_rank_of(sr, (uint32_t)ray_read_sym(ray_data(col), i,
+                                                                    col->type, col->attrs));
+    switch (col->type) {
+    case RAY_I64: case RAY_TIMESTAMP:
+        return ((const int64_t*)ray_data(col))[i];
+    case RAY_I32: case RAY_DATE: case RAY_TIME:
+        return (int64_t)((const int32_t*)ray_data(col))[i];
+    case RAY_I16:
+        return (int64_t)((const int16_t*)ray_data(col))[i];
+    default:   /* RAY_BOOL, RAY_U8 */
+        return (int64_t)((const uint8_t*)ray_data(col))[i];
+    }
+}
+
+/* One key's sorted rows, by tasks of `chunk` sorted positions (a multiple
+ * of 64, so each task owns whole words of the run-start bitmap): the scan
+ * marks where a new value starts (the comparator's ties: nulls placed by
+ * nf, -0.0 tied with 0.0, as the merge sort over the same key would) and
+ * measures the runs of equal values; the fill writes each row's dense rank
+ * from the starts before it. */
+typedef struct {
+    const sort_cmp_ctx_t* cmp;
+    const int64_t*        sorted;
+    int64_t               n;
+    int64_t               chunk;
+    uint64_t*             starts;   /* bit i: sorted position i starts a run */
+    int64_t*              steps;    /* per task: run starts after position 0 */
+    int64_t*              first;    /* per task: its first run start, -1: none */
+    int64_t*              last;     /* per task: its last run start */
+    int64_t*              gap;      /* per task: its longest run between two of its starts */
+    uint32_t*             rank;     /* fill: out, by row */
+} rc_dense_ctx_t;
+
+static void rc_dense_scan_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    rc_dense_ctx_t* c = (rc_dense_ctx_t*)arg;
+    int64_t lo = t * c->chunk, hi = lo + c->chunk;
+    if (hi > c->n) hi = c->n;
+    int64_t steps = 0, first = -1, last = -1, gap = 0;
+    for (int64_t w = lo >> 6; w < (hi + 63) >> 6; w++) c->starts[w] = 0;
+    for (int64_t i = lo; i < hi; i++) {
+        if (i > 0 && sort_cmp(c->cmp, c->sorted[i - 1], c->sorted[i]) == 0) continue;
+        if (i > 0) steps++;
+        c->starts[i >> 6] |= 1ULL << (i & 63);
+        if (first < 0) first = i;
+        else if (i - last > gap) gap = i - last;
+        last = i;
+    }
+    c->steps[t] = steps;
+    c->first[t] = first;
+    c->last[t] = last;
+    c->gap[t] = gap;
+}
+
+static void rc_dense_fill_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    rc_dense_ctx_t* c = (rc_dense_ctx_t*)arg;
+    int64_t lo = t * c->chunk, hi = lo + c->chunk;
+    if (hi > c->n) hi = c->n;
+    uint32_t cur = (uint32_t)c->steps[t];   /* the starts before lo, past position 0 */
+    for (int64_t i = lo; i < hi; i++) {
+        if (i > 0 && (c->starts[i >> 6] >> (i & 63) & 1)) cur++;
+        c->rank[c->sorted[i]] = cur;
+    }
+}
+
+/* Runs of equal leading keys sorted by the other keys, then by row: tasks
+ * take the runs starting in their positions. */
+typedef struct {
+    const sort_cmp_ctx_t* cmp;      /* the keys after the leading one */
+    int64_t*              idx;      /* in/out: rows in leading-key order */
+    int64_t*              tmp;
+    const uint64_t*       starts;
+    int64_t               n;
+    int64_t               chunk;
+} rc_refine_ctx_t;
+
+static inline int rc_cmp_row(const sort_cmp_ctx_t* c, int64_t a, int64_t b) {
+    int r = sort_cmp(c, a, b);
+    return r ? r : (a > b) - (a < b);
+}
+
+static void rc_sort_run(const sort_cmp_ctx_t* c, int64_t* a, int64_t* tmp, int64_t m) {
+    if (m <= 16) {
+        for (int64_t i = 1; i < m; i++) {
+            int64_t x = a[i], j = i - 1;
+            while (j >= 0 && rc_cmp_row(c, a[j], x) > 0) { a[j + 1] = a[j]; j--; }
+            a[j + 1] = x;
+        }
+        return;
+    }
+    int64_t h = m / 2;
+    rc_sort_run(c, a, tmp, h);
+    rc_sort_run(c, a + h, tmp + h, m - h);
+    if (rc_cmp_row(c, a[h - 1], a[h]) < 0) return;
+    int64_t i = 0, j = h, k = 0;
+    while (i < h && j < m) tmp[k++] = rc_cmp_row(c, a[i], a[j]) < 0 ? a[i++] : a[j++];
+    while (i < h) tmp[k++] = a[i++];
+    while (j < m) tmp[k++] = a[j++];
+    memcpy(a, tmp, (size_t)m * sizeof(int64_t));
+}
+
+/* The first run start at or after position p (n: none). */
+static inline int64_t rc_next_start(const uint64_t* starts, int64_t p, int64_t n) {
+    if (p >= n) return n;
+    int64_t w = p >> 6;
+    uint64_t x = starts[w] & (~0ULL << (p & 63));
+    int64_t nw = (n + 63) >> 6;
+    while (!x) {
+        if (++w >= nw) return n;
+        x = starts[w];
+    }
+    int64_t q = (w << 6) + __builtin_ctzll(x);
+    return q < n ? q : n;
+}
+
+static void rc_refine_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    rc_refine_ctx_t* c = (rc_refine_ctx_t*)arg;
+    int64_t lo = t * c->chunk, hi = lo + c->chunk;
+    if (hi > c->n) hi = c->n;
+    int64_t p = rc_next_start(c->starts, lo, c->n);
+    while (p < hi) {
+        int64_t q = rc_next_start(c->starts, p + 1, c->n);
+        if (q - p > 1) rc_sort_run(c->cmp, c->idx + p, c->tmp + p, q - p);
+        p = q;
+    }
+}
+
+typedef struct {
+    ray_t* const*                cols;
+    uint32_t                     n_cols;
+    const uint32_t* const*       ranks;   /* per key: dense ranks by row, or NULL: as it is */
+    const ray_sym_rank_t* const* sym;     /* per key: SYM lexical ranks, or NULL */
+    const int64_t*               mins;
+    const uint64_t*              ranges;
+    const uint8_t*               descs;
+    const uint8_t*               shifts;
+    uint64_t*                    keys;    /* out */
+    int64_t*                     idx;     /* out: iota */
+} rc_compose_ctx_t;
+
+static void rc_compose_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    rc_compose_ctx_t* c = (rc_compose_ctx_t*)arg;
+    for (int64_t i = start; i < end; i++) {
+        uint64_t composite = 0;
+        for (uint32_t k = 0; k < c->n_cols; k++) {
+            uint64_t part;
+            if (c->ranks[k]) {
+                part = c->ranks[k][i];   /* already in the key's direction */
+            } else {
+                part = (uint64_t)rc_raw_val(c->cols[k], i, c->sym[k]) - (uint64_t)c->mins[k];
+                if (c->descs[k]) part = c->ranges[k] - part;
+            }
+            composite |= part << c->shifts[k];
+        }
+        c->keys[i] = composite;
+        c->idx[i] = i;
+    }
+}
+
+static inline uint8_t rc_bits(uint64_t range) {
+    uint8_t b = 1;
+    while (b < 64 && ((uint64_t)1 << b) <= range) b++;
+    return b;
+}
+
+static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
+                               uint32_t n_cols, int64_t nrows,
+                               uint64_t** sorted_keys_out, ray_t** keys_hdr_out,
+                               const ray_sym_rank_t* const* prepared_ranks);
+
+/* One key sorted alone in direction `desc`, its runs of equal values
+ * scanned (rc_dense_scan_fn).  rc_key_ranks then gives its dense ranks by
+ * row; rc_key_free releases both. */
+typedef struct {
+    ray_t*    sk;        /* I64 rows in key order */
+    ray_t*    buf_hdr;   /* starts bitmap + per-task arrays */
+    uint64_t* starts;
+    int64_t*  steps;
+    uint32_t  n_tasks;
+    int64_t   chunk;
+    int64_t   runs;      /* distinct values */
+    int64_t   max_run;
+    ray_t*    col_arg[1];
+    uint8_t   desc_arg[1];
+    uint8_t   nf_arg[1];
+} rc_key_t;
+
+static void rc_key_free(rc_key_t* k) {
+    if (k->sk) ray_release(k->sk);
+    scratch_free(k->buf_hdr);
+    k->sk = NULL; k->buf_hdr = NULL;
+}
+
+/* False on OOM or a cancel (nothing left to free). */
+static bool rc_key_sort(rc_key_t* k, ray_t* col, uint8_t desc, uint8_t nf,
+                        int64_t nrows, ray_pool_t* pool) {
+    memset(k, 0, sizeof(*k));
+    k->col_arg[0] = col; k->desc_arg[0] = desc; k->nf_arg[0] = nf;
+    ray_t* sk = sort_indices_ex(k->col_arg, k->desc_arg, k->nf_arg, 1, nrows, NULL, NULL, NULL);
+    if (!sk || RAY_IS_ERR(sk)) {
+        if (sk) ray_error_free(sk);   /* a cancel or oom: the outer sort answers its own */
+        return false;
+    }
+    k->sk = sk;
+    uint32_t n_tasks = (pool && nrows >= SMALL_POOL_THRESHOLD)
+                       ? ray_pool_total_workers(pool) : 1;
+    if (n_tasks < 1) n_tasks = 1;
+    int64_t chunk = ((nrows + n_tasks - 1) / n_tasks + 63) & ~(int64_t)63;
+    n_tasks = (uint32_t)((nrows + chunk - 1) / chunk);
+    int64_t words = (nrows + 63) >> 6;
+    k->starts = (uint64_t*)scratch_alloc(&k->buf_hdr,
+                    (size_t)words * sizeof(uint64_t) + (size_t)n_tasks * 4 * sizeof(int64_t));
+    if (!k->starts) { rc_key_free(k); return false; }
+    k->steps = (int64_t*)(k->starts + words);
+    int64_t* first = k->steps + n_tasks;
+    int64_t* last = first + n_tasks;
+    int64_t* gap = last + n_tasks;
+    k->n_tasks = n_tasks;
+    k->chunk = chunk;
+    sort_cmp_ctx_t cctx = {
+        .vecs = k->col_arg, .desc = k->desc_arg, .nulls_first = k->nf_arg, .n_sort = 1,
+    };
+    rc_dense_ctx_t dc = {
+        .cmp = &cctx, .sorted = (const int64_t*)ray_data(sk), .n = nrows,
+        .chunk = chunk, .starts = k->starts, .steps = k->steps,
+        .first = first, .last = last, .gap = gap,
+    };
+    symrank_tasks(pool, rc_dense_scan_fn, &dc, n_tasks);
+    if (n_tasks > 1 && pool_cancelled(pool)) { rc_key_free(k); return false; }
+    /* steps become the starts before each task; runs measured across tasks */
+    int64_t total = 0, prev = 0, max_run = 0;
+    for (uint32_t t = 0; t < n_tasks; t++) {
+        int64_t c = k->steps[t];
+        k->steps[t] = total;
+        total += c;
+        if (first[t] >= 0) {
+            if (first[t] - prev > max_run) max_run = first[t] - prev;
+            if (gap[t] > max_run) max_run = gap[t];
+            prev = last[t];
+        }
+    }
+    if (nrows - prev > max_run) max_run = nrows - prev;
+    k->runs = total + 1;
+    k->max_run = max_run;
+    return true;
+}
+
+/* Dense ranks by row (0 for the key's first value); the caller
+ * scratch_free()s *hdr_out.  NULL on OOM or a cancel. */
+static uint32_t* rc_key_ranks(rc_key_t* k, int64_t nrows, ray_pool_t* pool, ray_t** hdr_out) {
+    uint32_t* r = (uint32_t*)scratch_alloc(hdr_out, (size_t)nrows * sizeof(uint32_t));
+    if (!r) return NULL;
+    rc_dense_ctx_t dc = {
+        .sorted = (const int64_t*)ray_data(k->sk), .n = nrows, .chunk = k->chunk,
+        .starts = k->starts, .steps = k->steps, .rank = r,
+    };
+    symrank_tasks(pool, rc_dense_fill_fn, &dc, k->n_tasks);
+    if (k->n_tasks > 1 && pool_cancelled(pool)) {
+        scratch_free(*hdr_out); *hdr_out = NULL;
+        return NULL;
+    }
+    return r;
+}
+
+/* Rows in the order of every key, from the leading key's sort: each run of
+ * equal leading keys sorted by the other keys, ties by row.  Writes `out`.
+ * False on OOM or a cancel. */
+static bool rc_refine_runs(rc_key_t* k, ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
+                           uint32_t n_cols, int64_t nrows, ray_pool_t* pool, int64_t* out) {
+    ray_t* tmp_hdr = NULL;
+    int64_t* tmp = (int64_t*)scratch_alloc(&tmp_hdr, (size_t)nrows * sizeof(int64_t));
+    if (!tmp) return false;
+    memcpy(out, ray_data(k->sk), (size_t)nrows * sizeof(int64_t));
+    sort_cmp_ctx_t rest = {
+        .vecs = cols + 1, .desc = descs ? descs + 1 : NULL,
+        .nulls_first = nulls_first ? nulls_first + 1 : NULL, .n_sort = n_cols - 1,
+    };
+    rc_refine_ctx_t rc = {
+        .cmp = &rest, .idx = out, .tmp = tmp, .starts = k->starts,
+        .n = nrows, .chunk = k->chunk,
+    };
+    symrank_tasks(pool, rc_refine_fn, &rc, k->n_tasks);
+    scratch_free(tmp_hdr);
+    return !(k->n_tasks > 1 && pool_cancelled(pool));
+}
+
+/* Refining runs pays a comparison sort per run, one task each: taken while
+ * the longest run stays within a small share of the rows. */
+static inline bool rc_refine_ok(const rc_key_t* k, int64_t nrows) {
+    int64_t lim = nrows / ((int64_t)k->n_tasks * 8);
+    if (lim < 65536) lim = 65536;
+    return k->max_run <= lim;
+}
+
+/* Dense ranks by row of one key in direction `desc` (0 for its first
+ * value), from a single-key sort of it; *top_out = the largest rank.  The
+ * caller scratch_free()s *hdr_out.  NULL on OOM or a cancel. */
+static uint32_t* rc_rank_key(ray_t* col, uint8_t desc, uint8_t nf, int64_t nrows,
+                             ray_pool_t* pool, ray_t** hdr_out, uint32_t* top_out) {
+    *hdr_out = NULL;
+    rc_key_t k;
+    if (!rc_key_sort(&k, col, desc, nf, nrows, pool)) return NULL;
+    uint32_t* r = rc_key_ranks(&k, nrows, pool, hdr_out);
+    *top_out = (uint32_t)(k.runs - 1);
+    rc_key_free(&k);
+    return r;
+}
+
 /* Sort columns and return index array (extended: optionally returns sorted keys).
  * cols:        array of n_cols vectors (sort keys, most significant first)
  * descs:       array of n_cols flags (0=asc, 1=desc), or NULL for all-asc
@@ -2342,7 +3249,7 @@ static void radix_decode_into(void* dst, int8_t type, const uint64_t* sorted_key
 static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
                                uint32_t n_cols, int64_t nrows,
                                uint64_t** sorted_keys_out, ray_t** keys_hdr_out,
-                               uint32_t* const* prepared_ranks) {
+                               const ray_sym_rank_t* const* prepared_ranks) {
     if (n_cols == 0 || nrows <= 0)
         return ray_vec_new(RAY_I64, 0);
     /* No n_cols cap here: the composite-radix fast path below (`fits`)
@@ -2417,14 +3324,14 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
 
             /* Build SYM rank mappings (intern_id -> sorted rank by string) */
             ray_t* enum_ranks_hdr;
-            uint32_t** enum_ranks = (uint32_t**)scratch_calloc(&enum_ranks_hdr,
-                                         (size_t)n_cols * sizeof(uint32_t*));
+            const ray_sym_rank_t** enum_ranks = (const ray_sym_rank_t**)scratch_calloc(&enum_ranks_hdr,
+                                         (size_t)n_cols * sizeof(ray_sym_rank_t*));
             if (enum_ranks) {
                 for (uint32_t k = 0; k < n_cols; k++) {
                     if (RAY_IS_SYM(cols[k]->type)) {
                         enum_ranks[k] = prepared_ranks ? prepared_ranks[k] : NULL;
                         if (!enum_ranks[k])
-                            enum_ranks[k] = build_enum_rank(cols[k], nrows,
+                            enum_ranks[k] = build_sym_rank(cols[k], nrows,
                                                            &enum_rank_hdrs[k]);
                         if (!enum_ranks[k]) { can_radix = false; break; }
                     }
@@ -2724,7 +3631,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                             uint8_t cattrs = col->attrs;
                             for (int64_t i = 0; i < nrows; i++) {
                                 uint32_t raw = (uint32_t)ray_read_sym(cdata, i, ctype, cattrs);
-                                int64_t v = (int64_t)enum_ranks[k][raw];
+                                int64_t v = (int64_t)ray_sym_rank_of(enum_ranks[k], raw);
                                 if (v < kmin) kmin = v;
                                 if (v > kmax) kmax = v;
                             }
@@ -2777,143 +3684,178 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
 
                 if (total_bits > 64) {
                     fits = false;
-                    /* --- Rank-then-compose fallback ---
-                     * The composite bit budget overflows because at least
-                     * one key has a value range that doesn't fit (typical:
-                     * F64 columns whose sign-flipped IEEE-754 encoding
-                     * spans most of the 64-bit space).  Fall back to a
-                     * rank-encoded composite: for each key, run a single-
-                     * key sort to produce a dense rank in [0..K_k), then
-                     * compose the ranks.  Bits per key shrinks from
-                     * "data range" to "ceil(log2 distinct_count)", which
-                     * always fits for n_cols * ceil(log2 nrows) <= 64. */
-                    ray_t* rank_buf_hdr;
-                    size_t rank_off_ranks = (size_t)n_cols * sizeof(ray_t*);
-                    size_t rank_off_max = rank_off_ranks
-                                          + (size_t)n_cols * sizeof(uint32_t*);
-                    size_t rank_buf_bytes = rank_off_max
-                                            + (size_t)n_cols * sizeof(uint32_t);
-                    uint8_t* rank_buf = (uint8_t*)scratch_calloc(&rank_buf_hdr,
-                                                                  rank_buf_bytes);
-                    bool rank_ok = rank_buf != NULL;
-                    ray_t** rank_hdrs = (ray_t**)rank_buf;
-                    uint32_t** ranks = (uint32_t**)(rank_buf + rank_off_ranks);
-                    uint32_t* rank_max = (uint32_t*)(rank_buf + rank_off_max);
-                    for (uint32_t k = 0; k < n_cols && rank_ok; k++) {
-                        uint8_t kdesc = descs ? descs[k] : 0;
-                        uint8_t knf   = nulls_first ? nulls_first[k]
-                                                    : sort_nulls_first(kdesc);
-                        ray_t* col_arg[1] = { cols[k] };
-                        uint8_t desc_arg[1] = { kdesc };
-                        uint8_t nf_arg[1]   = { knf };
-                        ray_t* sk_idx = sort_indices_ex(col_arg, desc_arg,
-                                                         nf_arg, 1, nrows,
-                                                         NULL, NULL,
-                                                         enum_ranks + k);
-                        if (!sk_idx || RAY_IS_ERR(sk_idx)) {
-                            if (sk_idx) ray_error_free(sk_idx);   /* a cancel or oom: the outer sort answers its own */
-                            rank_ok = false;
-                            break;
+                    /* --- Rank-then-compose ---
+                     * The composite overflows: at least one key's value
+                     * range does not fit (typical: a 64-bit id, or an F64
+                     * key whose sign-flipped encoding spans most of the
+                     * space).  The widest keys are replaced by their dense
+                     * ranks (rc_rank_key) until the composite fits; a dense
+                     * rank needs ceil(log2 distinct) bits.  Float, string
+                     * and guid keys are always ranked; SYM keys are dense
+                     * lexical ranks already.  Ranked keys carry their own
+                     * direction; the others are encoded as the direct
+                     * composite encodes them. */
+                    size_t rc_bytes = (size_t)n_cols * (2 * sizeof(ray_t*) + sizeof(uint32_t*)
+                                      + sizeof(ray_sym_rank_t*) + sizeof(int64_t)
+                                      + sizeof(uint64_t) + 4);
+                    ray_t* rc_hdr = NULL;
+                    char* rc_buf = (char*)scratch_calloc(&rc_hdr, rc_bytes);
+                    bool rank_ok = rc_buf != NULL;
+                    ray_t** rank_hdrs = (ray_t**)rc_buf;
+                    uint32_t** ranks = (uint32_t**)(rank_hdrs + n_cols);
+                    const ray_sym_rank_t** rsym = (const ray_sym_rank_t**)(ranks + n_cols);
+                    int64_t* rmin = (int64_t*)(rsym + n_cols);
+                    uint64_t* rrange = (uint64_t*)(rmin + n_cols);
+                    uint8_t* rbits = (uint8_t*)(rrange + n_cols);
+                    uint8_t* rdesc = rbits + n_cols;
+                    uint8_t* rshift = rdesc + n_cols;
+                    uint8_t* rmust = rshift + n_cols;   /* 1: ranked whatever the width */
+                    uint32_t rtotal = 0;
+                    for (uint32_t k = 0; rank_ok && k < n_cols; k++) {
+                        rdesc[k] = descs ? descs[k] : 0;
+                        bool nf_default = !nulls_first ||
+                                          nulls_first[k] == sort_nulls_first(rdesc[k]);
+                        if (enum_ranks[k]) {
+                            rsym[k] = enum_ranks[k];
+                            rrange[k] = enum_ranks[k]->n ? enum_ranks[k]->n - 1 : 0;
+                        } else if (!has_wide_key && nf_default &&
+                                   rc_raw_type(cols[k]->type)) {
+                            rmin[k] = mins[k];
+                            rrange[k] = (uint64_t)maxs[k] - (uint64_t)mins[k];
+                        } else {
+                            rmust[k] = 1;
+                            rrange[k] = UINT64_MAX;
                         }
-                        int64_t* sk_idx_data = (int64_t*)ray_data(sk_idx);
-                        uint32_t* r = (uint32_t*)scratch_alloc(&rank_hdrs[k],
-                                          (size_t)nrows * sizeof(uint32_t));
-                        if (!r) { ray_release(sk_idx); rank_ok = false; break; }
-                        ranks[k] = r;
-                        /* Dense-rank tie detection must use the same null
-                         * ordering as the sub-sort so that null/non-null
-                         * pairs aren't treated as ties (and so that two
-                         * nulls do collapse to the same rank). */
-                        sort_cmp_ctx_t cctx = {
-                            .vecs = col_arg, .desc = desc_arg,
-                            .nulls_first = nf_arg, .n_sort = 1,
-                        };
-                        uint32_t cur = 0;
-                        r[sk_idx_data[0]] = 0;
-                        for (int64_t i = 1; i < nrows; i++) {
-                            if (sort_cmp(&cctx, sk_idx_data[i-1], sk_idx_data[i]) != 0)
-                                cur++;
-                            r[sk_idx_data[i]] = cur;
-                        }
-                        rank_max[k] = cur;
-                        ray_release(sk_idx);
+                        rbits[k] = rc_bits(rrange[k]);
+                        rtotal += rbits[k];
                     }
-                    if (rank_ok) {
-                        ray_t* rank_bits_hdr;
-                        uint8_t* rank_bits = (uint8_t*)scratch_alloc(&rank_bits_hdr,
-                                                                      n_cols);
-                      if (rank_bits) {
-                        /* Accumulate in a wider type: up to 16 keys * 63
-                         * bits each = 1008, which would wrap a uint8_t. */
-                        uint16_t rank_total = 0;
-                        for (uint32_t k = 0; k < n_cols; k++) {
-                            uint8_t b = 1;
-                            while (((uint64_t)1 << b) <= rank_max[k] && b < 64) b++;
-                            rank_bits[k] = b;
-                            rank_total = (uint16_t)(rank_total + b);
-                        }
-                        if (rank_total <= 64) {
-                            ray_t* rshift_hdr;
-                            uint8_t* rshift = (uint8_t*)scratch_alloc(&rshift_hdr,
-                                                                       n_cols);
-                          if (rshift) {
-                            uint16_t accum = 0;
-                            for (int k = n_cols - 1; k >= 0; k--) {
-                                rshift[k] = (uint8_t)accum;
-                                accum = (uint16_t)(accum + rank_bits[k]);
-                            }
-                            uint8_t rcomp_nbytes = (uint8_t)((rank_total + 7) / 8);
-                            if (rcomp_nbytes < 1) rcomp_nbytes = 1;
-                            ray_pool_t* rk_pool =
-                                (nrows >= SMALL_POOL_THRESHOLD) ? pool : NULL;
-                            ray_t* rkeys_hdr;
-                            uint64_t* rkeys = (uint64_t*)scratch_alloc(&rkeys_hdr,
-                                                  (size_t)nrows * sizeof(uint64_t));
-                            if (rkeys) {
-                                for (int64_t i = 0; i < nrows; i++) {
-                                    uint64_t composite = 0;
-                                    for (uint32_t k = 0; k < n_cols; k++)
-                                        composite |= ((uint64_t)ranks[k][i]) << rshift[k];
-                                    rkeys[i] = composite;
-                                    indices[i] = i;
-                                }
-                                iota_done = true;
-                                if (nrows <= RADIX_SORT_THRESHOLD) {
-                                    key_introsort(rkeys, indices, nrows);
+                    /* A leading key that is ranked anyway (it must be, or it
+                     * is the widest) is sorted alone first.  When its runs
+                     * of equal values are short -- a high-cardinality id --
+                     * sorting each run by the other keys finishes the sort:
+                     * no other key is ranked and no composite sorted.  Else
+                     * its dense ranks go into the composite. */
+                    bool refined = false;
+                    bool lead = rank_ok && n_cols > 1 && !rsym[0] &&
+                                (rmust[0] || rtotal > 64);
+                    /* (a SYM key after it would be compared through its
+                     * strings: the composite takes its ranks instead).  A
+                     * leading key of 48 bits or more counts as wide: an id
+                     * or a timestamp. */
+                    bool widest = true;
+                    for (uint32_t k = 1; lead && k < n_cols; k++) {
+                        if (rsym[k]) lead = false;
+                        if (rbits[k] > rbits[0]) widest = false;
+                    }
+                    if (lead && !rmust[0] && !widest && rbits[0] < 48) lead = false;
+                    if (lead) {
+                        rc_key_t lk;
+                        uint8_t knf = nulls_first ? nulls_first[0]
+                                                  : sort_nulls_first(rdesc[0]);
+                        if (!rc_key_sort(&lk, cols[0], rdesc[0], knf, nrows, pool)) {
+                            rank_ok = false;
+                        } else {
+                            if (rc_refine_ok(&lk, nrows)) {
+                                refined = rc_refine_runs(&lk, cols, descs, nulls_first,
+                                                         n_cols, nrows, pool, indices);
+                                if (refined) {
                                     sorted_idx = indices;
+                                    iota_done = true;
                                     radix_done = true;
                                 } else {
-                                    ray_t *rktmp_hdr, *ritmp_hdr;
-                                    uint64_t* rktmp = (uint64_t*)scratch_alloc(&rktmp_hdr,
-                                                          (size_t)nrows * sizeof(uint64_t));
-                                    int64_t* ritmp = (int64_t*)scratch_alloc(&ritmp_hdr,
-                                                         (size_t)nrows * sizeof(int64_t));
-                                    if (rktmp && ritmp) {
-                                        sorted_idx = msd_radix_sort_run(
-                                            rk_pool, rkeys, indices,
-                                            rktmp, ritmp, nrows, rcomp_nbytes, NULL);
-                                        radix_done = (sorted_idx != NULL);
-                                    }
-                                    if (rktmp_hdr) scratch_free(rktmp_hdr);
-                                    if (sorted_idx != ritmp) {
-                                        if (ritmp_hdr) scratch_free(ritmp_hdr);
-                                    } else {
-                                        radix_itmp_hdr = ritmp_hdr;
-                                    }
+                                    rank_ok = false;
                                 }
-                                scratch_free(rkeys_hdr);
+                            } else {
+                                ranks[0] = rc_key_ranks(&lk, nrows, pool, &rank_hdrs[0]);
+                                if (!ranks[0]) rank_ok = false;
+                                else {
+                                    rtotal -= rbits[0];
+                                    rbits[0] = rc_bits((uint64_t)(lk.runs - 1));
+                                    rtotal += rbits[0];
+                                }
                             }
-                          } /* if (rshift) */
-                            scratch_free(rshift_hdr);
+                            rc_key_free(&lk);
                         }
-                      } /* if (rank_bits) */
-                        scratch_free(rank_bits_hdr);
                     }
-                    if (rank_buf) {
+                    /* The keys that must be ranked, then the widest of the
+                     * others while the composite overflows. */
+                    for (;;) {
+                        if (!rank_ok || refined) break;
+                        int64_t pick = -1;
+                        for (uint32_t k = 0; k < n_cols && pick < 0; k++)
+                            if (rmust[k] && !ranks[k]) pick = k;
+                        if (pick < 0 && rtotal > 64)
+                            for (uint32_t k = 0; k < n_cols; k++)
+                                if (!ranks[k] && !rsym[k] &&
+                                    (pick < 0 || rbits[k] > rbits[pick]))
+                                    pick = k;
+                        if (pick < 0) break;
+                        uint8_t knf = nulls_first ? nulls_first[pick]
+                                                  : sort_nulls_first(rdesc[pick]);
+                        uint32_t top = 0;
+                        ranks[pick] = rc_rank_key(cols[pick], rdesc[pick], knf, nrows,
+                                                  pool, &rank_hdrs[pick], &top);
+                        if (!ranks[pick]) { rank_ok = false; break; }
+                        rtotal -= rbits[pick];
+                        rbits[pick] = rc_bits(top);
+                        rtotal += rbits[pick];
+                    }
+                    if (!refined && rank_ok && rtotal <= 64) {
+                        uint16_t accum = 0;
+                        for (int k = (int)n_cols - 1; k >= 0; k--) {
+                            rshift[k] = (uint8_t)accum;
+                            accum = (uint16_t)(accum + rbits[k]);
+                        }
+                        uint8_t rcomp_nbytes = (uint8_t)((rtotal + 7) / 8);
+                        if (rcomp_nbytes < 1) rcomp_nbytes = 1;
+                        ray_pool_t* rk_pool =
+                            (nrows >= SMALL_POOL_THRESHOLD) ? pool : NULL;
+                        ray_t* rkeys_hdr;
+                        uint64_t* rkeys = (uint64_t*)scratch_alloc(&rkeys_hdr,
+                                              (size_t)nrows * sizeof(uint64_t));
+                        if (rkeys) {
+                            rc_compose_ctx_t cc = {
+                                .cols = cols, .n_cols = n_cols,
+                                .ranks = (const uint32_t* const*)ranks, .sym = rsym,
+                                .mins = rmin, .ranges = rrange, .descs = rdesc,
+                                .shifts = rshift, .keys = rkeys, .idx = indices,
+                            };
+                            if (rk_pool)
+                                ray_pool_dispatch(rk_pool, rc_compose_fn, &cc, nrows);
+                            else
+                                rc_compose_fn(&cc, 0, 0, nrows);
+                            iota_done = true;
+                            if (nrows <= RADIX_SORT_THRESHOLD) {
+                                key_introsort(rkeys, indices, nrows);
+                                sorted_idx = indices;
+                                radix_done = true;
+                            } else {
+                                ray_t *rktmp_hdr, *ritmp_hdr;
+                                uint64_t* rktmp = (uint64_t*)scratch_alloc(&rktmp_hdr,
+                                                      (size_t)nrows * sizeof(uint64_t));
+                                int64_t* ritmp = (int64_t*)scratch_alloc(&ritmp_hdr,
+                                                     (size_t)nrows * sizeof(int64_t));
+                                if (rktmp && ritmp) {
+                                    sorted_idx = msd_radix_sort_run(
+                                        rk_pool, rkeys, indices,
+                                        rktmp, ritmp, nrows, rcomp_nbytes, NULL);
+                                    radix_done = (sorted_idx != NULL);
+                                }
+                                if (rktmp_hdr) scratch_free(rktmp_hdr);
+                                if (sorted_idx != ritmp) {
+                                    if (ritmp_hdr) scratch_free(ritmp_hdr);
+                                } else {
+                                    radix_itmp_hdr = ritmp_hdr;
+                                }
+                            }
+                            scratch_free(rkeys_hdr);
+                        }
+                    }
+                    if (rc_buf) {
                         for (uint32_t k = 0; k < n_cols; k++)
                             if (rank_hdrs[k]) scratch_free(rank_hdrs[k]);
                     }
-                    scratch_free(rank_buf_hdr);
+                    scratch_free(rc_hdr);
                 }
 
                 /* radix_encode_ctx_t (internal.h) carries fixed 16-key
@@ -3058,16 +4000,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                  * unwritten, and a later round on this thread would merge
                  * through it: stop.  The check below answers cancel. */
                 while (run_size < nrows && !pool_cancelled(pool)) {
-                    int64_t n_pairs = (nrows + 2 * run_size - 1) / (2 * run_size);
-                    sort_merge_ctx_t mctx = {
-                        .cmp_ctx = &cmp_ctx, .src = src, .dst = dst,
-                        .nrows = nrows, .run_size = run_size,
-                    };
-                    if (pool && n_pairs > 1)
-                        ray_pool_dispatch_n(pool, sort_merge_fn, &mctx,
-                                            (uint32_t)n_pairs);
-                    else
-                        sort_merge_fn(&mctx, 0, 0, n_pairs);
+                    sort_merge_pass(pool, &cmp_ctx, src, dst, nrows, run_size);
                     int64_t* t = src; src = dst; dst = t;
                     run_size *= 2;
                 }
@@ -4500,7 +5433,7 @@ ray_t* ray_rank_fn(ray_t* x) {
  * published through it; the dispatch barrier joins all tasks before return. */
 typedef struct {
     ray_t**  key_cols;
-    uint32_t** sym_ranks; /* lexical rank by raw intern ID, prepared before dispatch */
+    const ray_sym_rank_t** sym_ranks; /* lexical rank by raw intern ID, prepared before dispatch */
     int64_t  n_keys;
     uint8_t  descending;
     _Atomic int* ordered;
@@ -4511,9 +5444,11 @@ typedef struct {
 static int sorted_check_sym_cmp(const sorted_check_ctx_t* c, int64_t k,
                                 int64_t ia, int64_t ib) {
     if (ia == ib) return 0;
-    if (c->sym_ranks && c->sym_ranks[k])
-        return (c->sym_ranks[k][ia] > c->sym_ranks[k][ib]) -
-               (c->sym_ranks[k][ia] < c->sym_ranks[k][ib]);
+    if (c->sym_ranks && c->sym_ranks[k]) {
+        uint32_t ra = ray_sym_rank_of(c->sym_ranks[k], (uint32_t)ia);
+        uint32_t rb = ray_sym_rank_of(c->sym_ranks[k], (uint32_t)ib);
+        return (ra > rb) - (ra < rb);
+    }
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(c->key_cols[k]);
     ray_t* sa = ray_sym_domain_str(dom, ia);
     ray_t* sb = ray_sym_domain_str(dom, ib);
@@ -4665,7 +5600,7 @@ static bool sorted_check_probe(sorted_check_ctx_t* c, int64_t nrows,
  * partition caller supplies neither and needs no per-key rank buffers. */
 static bool sorted_check_run(ray_t** key_cols, int64_t n_keys,
                              uint8_t descending, int64_t nrows,
-                             uint32_t** ranks, ray_t** rank_hdrs) {
+                             const ray_sym_rank_t** ranks, ray_t** rank_hdrs) {
     if (nrows < 2) return true;
     _Atomic int ordered = 1;
     sorted_check_ctx_t sctx = {
@@ -4684,7 +5619,7 @@ static bool sorted_check_run(ray_t** key_cols, int64_t n_keys,
         if (start == nrows) return true;
         for (int64_t k = 0; k < n_keys; k++) {
             if (key_cols[k]->type != RAY_SYM) continue;
-            ranks[k] = build_enum_rank(key_cols[k], nrows, &rank_hdrs[k]);
+            ranks[k] = build_sym_rank(key_cols[k], nrows, &rank_hdrs[k]);
             if (!ranks[k]) { parallel = false; break; }
         }
     } else if (has_sym) {
@@ -4855,14 +5790,14 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
      * then descending bytes. Key counts are unbounded, including repeated
      * names, so no per-key arrays may live on the stack. Freed on every exit. */
     const size_t per_key = sizeof(int64_t) + sizeof(ray_t*) +
-                           sizeof(uint32_t*) + sizeof(ray_t*) + sizeof(uint8_t);
+                           sizeof(ray_sym_rank_t*) + sizeof(ray_t*) + sizeof(uint8_t);
     if ((uint64_t)n_keys > SIZE_MAX / per_key)
         return ray_error("limit", "xasc/xdesc: too many sort keys");
     ray_t* k_hdr;
     int64_t* key_ids = (int64_t*)scratch_calloc(&k_hdr, (size_t)n_keys * per_key);
     if (!key_ids) return ray_error("oom", NULL);
     ray_t** key_cols = (ray_t**)(key_ids + n_keys);
-    uint32_t** prepared_ranks = (uint32_t**)(key_cols + n_keys);
+    const ray_sym_rank_t** prepared_ranks = (const ray_sym_rank_t**)(key_cols + n_keys);
     ray_t** prepared_hdrs = (ray_t**)(prepared_ranks + n_keys);
     uint8_t* descs = (uint8_t*)(prepared_hdrs + n_keys);
 
@@ -4907,7 +5842,7 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
 
     /* Already-in-order detection: one bail-early pass comparing consecutive
      * rows with EXACTLY the sort's ordering — integer family raw, SYM
-     * lexicographic through the column's domain (build_enum_rank's
+     * lexicographic through the column's domain (build_sym_rank's
      * comparator: memcmp over the common prefix, then length).  A table
      * that already sits in the requested order — e.g. an in-query
      * (xasc t ['sym 'time]) re-asserting the store's layout — returns the

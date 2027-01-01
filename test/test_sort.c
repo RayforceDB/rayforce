@@ -42,6 +42,8 @@
 #include "ops/ops.h"
 #include "ops/internal.h"
 #include "table/sym.h"
+#include "table/domain.h"
+#include <unistd.h>
 #include "lang/internal.h"
 #include "lang/env.h"     /* ray_env_set */
 #include "core/pool.h"    /* ray_pool_test_cancel_at */
@@ -1701,8 +1703,9 @@ static test_result_t test_unsorted_symbol_rank_reuse(void) {
     PASS();
 }
 
-/* The optional LUT must not turn a sparse but sorted column into a
- * declined shortcut. Intern padding BEFORE the used names. */
+/* A column holding two ids high in a large vocabulary: the ranks cover
+ * the two ids alone (no vocabulary-sized LUT, no density refusal), and the
+ * sortedness shortcut still holds. Intern padding BEFORE the used names. */
 static test_result_t test_sorted_symbol_sparse_fallback(void) {
     ray_heap_init();
     ray_sym_init();
@@ -1717,8 +1720,13 @@ static test_result_t test_sorted_symbol_sparse_fallback(void) {
     int64_t values[] = {a, a, a, a, z, z, z, z};
     ray_t* sym = ray_vec_from_raw(RAY_SYM, values, 8);
     ray_t* hdr = NULL;
-    TEST_ASSERT_TRUE(build_enum_rank(sym, 8, &hdr) == NULL);
-    TEST_ASSERT_TRUE(hdr == NULL); /* density guard, not allocation failure */
+    const ray_sym_rank_t* rk = build_sym_rank(sym, 8, &hdr);
+    TEST_ASSERT_NOT_NULL(rk);
+    TEST_ASSERT_NOT_NULL(hdr);
+    TEST_ASSERT_EQ_I(rk->n, 2);
+    TEST_ASSERT_EQ_I(ray_sym_rank_of(rk, (uint32_t)a), 0);   /* "late-a" < "late-z" */
+    TEST_ASSERT_EQ_I(ray_sym_rank_of(rk, (uint32_t)z), 1);
+    scratch_free(hdr);
     TEST_ASSERT_TRUE(ray_key_cols_sorted(&sym, 1, 0, 8));
     TEST_ASSERT_FALSE(ray_key_cols_sorted(&sym, 1, 1, 8));
     int64_t name = ray_sym_intern("sparse-key", 10);
@@ -1968,6 +1976,174 @@ static test_result_t test_time_key_width_rank_budget(void) {
     TEST_ASSERT_TRUE(ray_key_cols_sorted(sorted, 2, 0, n));
     ray_release(out); ray_release(keys); ray_release(table);
     ray_release(syms); ray_release(times); ray_release(rows);
+    ray_runtime_destroy(rt);
+    PASS();
+}
+
+/* A FILE-domain SYM key over a vocabulary larger than the column, from a
+ * plain and from an FSST-compressed symfile: the ranks are read straight
+ * from the file (no entry becomes a retained atom), and the order is the
+ * strings' order — checked against the strings the test interned, not
+ * through the domain — with equal ids in row order.  Shape 0 holds ~150k
+ * distinct ids (parallel ranking), 1 holds 300 ids spread over the file,
+ * 2 the first 200 ids only: few ids against the rows, so every id up to
+ * the largest is ranked without the marking pass. */
+#define SYMRANK_VOCAB 200000
+#define SYMRANK_ROWS  150000
+static int symrank_gen(int64_t i, char* buf) {
+    /* intern order unrelated to string order; odd entries share a
+     * 40-byte prefix, past the 32 bytes a sort key packs */
+    int64_t x = (i * 7919) % 200003;
+    return (i & 1) ? snprintf(buf, 96, "shared-prefix-longer-than-the-packed-key-%lld", (long long)x)
+                   : snprintf(buf, 96, "w%lld", (long long)x);
+}
+static void symrank_clean(const char* p) {
+    char b[512];
+    unlink(p);
+    snprintf(b, sizeof(b), "%s.lk", p); unlink(b);
+    snprintf(b, sizeof(b), "%s.ix", p); unlink(b);
+    snprintf(b, sizeof(b), "%s.ixh", p); unlink(b);
+}
+/* position -> the string interned there ("" at 0) */
+static int symrank_at(int64_t pos, char* buf) {
+    if (pos == 0) { buf[0] = 0; return 0; }
+    return symrank_gen(pos - 1, buf);
+}
+static int symrank_cmp_pos(int64_t a, int64_t b) {
+    char ba[96], bb[96];
+    int la = symrank_at(a, ba), lb = symrank_at(b, bb);
+    int m = la < lb ? la : lb;
+    int c = memcmp(ba, bb, (size_t)m);
+    return c ? c : (la > lb) - (la < lb);
+}
+static test_result_t test_sym_rank_file_vocab(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    const char* p = ray_test_tmp("/tmp/rayforce_test_sort_symrank");
+    char buf[96];
+    for (int z = 0; z < 2; z++) {
+        symrank_clean(p);
+        ray_sym_domain_t* d = ray_sym_domain_open_or_create(p);
+        TEST_ASSERT_NOT_NULL(d);
+        for (int64_t i = 0; i < SYMRANK_VOCAB; i++) {
+            int l = symrank_gen(i, buf);
+            TEST_ASSERT_EQ_I(ray_sym_domain_intern(d, buf, (size_t)l), i + 1);
+        }
+        TEST_ASSERT_EQ_I(ray_sym_domain_flush_append(d, false), RAY_OK);
+        ray_sym_domain_release(d);
+        if (z) {
+            TEST_ASSERT_EQ_I(ray_sym_domain_compress(p), RAY_OK);
+            FILE* f = fopen(p, "rb");
+            char magic[4] = {0};
+            TEST_ASSERT_NOT_NULL(f);
+            TEST_ASSERT_EQ_I(fread(magic, 1, 4, f), 4);
+            fclose(f);
+            TEST_ASSERT_TRUE(memcmp(magic, "STRZ", 4) == 0);
+        }
+        d = ray_sym_domain_open(p);
+        TEST_ASSERT_NOT_NULL(d);
+        for (int few = 0; few < 3; few++) {
+            ray_t* k = ray_sym_vec_new(RAY_SYM_W64, SYMRANK_ROWS);
+            ray_t* r = ray_vec_new(RAY_I64, SYMRANK_ROWS);
+            TEST_ASSERT_TRUE(k && !RAY_IS_ERR(k) && r && !RAY_IS_ERR(r));
+            k->len = r->len = SYMRANK_ROWS;
+            int64_t* kd = (int64_t*)ray_data(k);
+            int64_t* rd = (int64_t*)ray_data(r);
+            for (int64_t i = 0; i < SYMRANK_ROWS; i++) {
+                int64_t pos = few == 2 ? 1 + (i * 7) % 200
+                            : few ? 1 + ((i % 300) * 661) % SYMRANK_VOCAB
+                                  : 1 + (i * 48271) % SYMRANK_VOCAB;
+                kd[i] = i % 53 == 0 ? 0 : pos;
+                rd[i] = i % 5;
+            }
+            ray_sym_domain_retain(d);
+            k->sym_domain = d;
+            int64_t m0 = ray_sym_domain_test_materialized();
+            for (int desc = 0; desc < 2; desc++) {
+                /* the SYM key alone, then (r, k): composite radix */
+                for (int multi = 0; multi < 2; multi++) {
+                    ray_t* cols[2] = { multi ? r : k, k };
+                    uint8_t descs[2] = { (uint8_t)desc, (uint8_t)desc };
+                    ray_t* idx = ray_sort_indices(cols, descs, NULL, (uint8_t)(1 + multi),
+                                                  SYMRANK_ROWS);
+                    TEST_ASSERT_TRUE(idx && !RAY_IS_ERR(idx));
+                    const int64_t* ix = (const int64_t*)ray_data(idx);
+                    for (int64_t i = 1; i < SYMRANK_ROWS; i++) {
+                        int64_t a = ix[i - 1], b = ix[i];
+                        int c = multi ? (rd[a] > rd[b]) - (rd[a] < rd[b]) : 0;
+                        if (c == 0) c = symrank_cmp_pos(kd[a], kd[b]);
+                        if (desc) c = -c;
+                        TEST_ASSERT_TRUE(c < 0 || (c == 0 && a < b));
+                    }
+                    ray_release(idx);
+                }
+            }
+            TEST_ASSERT_EQ_I(ray_sym_domain_test_materialized(), m0);
+            ray_release(k);
+            ray_release(r);
+        }
+        ray_sym_domain_release(d);
+    }
+    symrank_clean(p);
+    ray_runtime_destroy(rt);
+    PASS();
+}
+
+/* Cancellation inside a parallel string sort (STR) and a SYM rank build.
+ * A cancelled query's pool skips every later dispatch, so per-task output
+ * (histograms, offsets, common-prefix lengths, per-chunk counts and string
+ * statistics) is never written.  (iasc W) runs once per dispatch it makes,
+ * the cancel landing right before that dispatch, over blocks filled with
+ * garbage (ray_heap_test_scribble): every run answers `cancel` until the
+ * one armed past the sort's last dispatch, which answers the reference.
+ * Under the pool's flag alone every one of those runs answers `cancel`.
+ * The strings run past the packed key and fall in two heads, so the
+ * string sort partitions its large buckets again. */
+static test_result_t test_sort_strings_cancel_at_dispatch(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    static const char* const mk[2] = {
+        "(set W (as 'STR (map (fn [x] (format \"%%\" (if (== 0 (% x 2)) \"the-very-long-shared-prefix-of-forty-bytes-\" \"tho-very-long-shared-prefix-of-forty-bytes-\") x)) (% (* (til 200000) 7919) 1000003))))",
+        "(set W (as 'SYM (map (fn [x] (format \"%%\" (if (== 0 (% x 2)) \"the-very-long-shared-prefix-of-forty-bytes-\" \"tho-very-long-shared-prefix-of-forty-bytes-\") x)) (% (* (til 200000) 7919) 1000003))))",
+    };
+    for (int s = 0; s < 2; s++) {
+        ray_t* w = ray_eval_str(mk[s]);
+        TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+        ray_release(w);
+        ray_t* ref = ray_eval_str("(iasc W)");
+        TEST_ASSERT_TRUE(ref && !RAY_IS_ERR(ref) && ref->len == 200000);
+        ray_heap_test_scribble(true);
+        int last = 0;
+        for (int mode = 0; mode < 2; mode++) {
+            for (int k = 1; k <= 400 && (mode == 0 ? last == 0 : k < last); k++) {
+                ray_pool_test_cancel_at((uint32_t)k, mode == 1);
+                ray_t* r = ray_eval_str("(iasc W)");
+                ray_pool_test_cancel_at(0, false);
+                ray_clear_interrupt();
+                bool err = r && RAY_IS_ERR(r);
+                bool is_cancel = err && strcmp(ray_err_code(r), "cancel") == 0;
+                bool same = r && !err && r->len == ref->len &&
+                            memcmp(ray_data(r), ray_data(ref), (size_t)r->len * 8) == 0;
+                if (r) ray_release(r);
+                if (!(is_cancel || (mode == 0 && same))) ray_heap_test_scribble(false);
+                TEST_ASSERT_FMT(is_cancel || (mode == 0 && same),
+                                "shape %d mode %d, cancel before dispatch %d: %s",
+                                s, mode, k, err ? "an error other than cancel"
+                                                : "an answer that is not the sort's");
+                if (mode == 0 && same) last = k;
+            }
+            if (mode == 0) {
+                if (last <= 1) ray_heap_test_scribble(false);
+                /* the sort dispatched (several times), and a cancel before
+                 * each dispatch answered cancel within the bound */
+                TEST_ASSERT_FMT(last > 1, "shape %d: no run answered within 400 dispatches (%d)", s, last);
+            }
+        }
+        ray_heap_test_scribble(false);
+        ray_release(ref);
+    }
     ray_runtime_destroy(rt);
     PASS();
 }
@@ -2451,6 +2627,8 @@ const test_entry_t sort_entries[] = {
     { "sort/sorted_many_repeated_keys", test_sorted_many_repeated_keys, NULL, NULL },
     { "sort/unsorted_symbol_rank_reuse", test_unsorted_symbol_rank_reuse, NULL, NULL },
     { "sort/sorted_symbol_sparse_fallback", test_sorted_symbol_sparse_fallback, NULL, NULL },
+    { "sort/sym_rank_file_vocab", test_sym_rank_file_vocab, NULL, NULL },
+    { "sort/strings_cancel_at_dispatch", test_sort_strings_cancel_at_dispatch, NULL, NULL },
     { "sort/sorted_symbol_rank_check", test_sorted_symbol_rank_check, NULL, NULL },
     /* xrank tests */
     { "sort/xrank_basic",               test_xrank_basic,               NULL, NULL },

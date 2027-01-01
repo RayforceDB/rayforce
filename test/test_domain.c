@@ -1571,8 +1571,8 @@ static test_result_t test_domain_r7_eq_fast_path(void) {
     PASS();
 }
 
-/* Sort over a FILE-domain SYM key (ops/sort.c): both the lex rank LUT
- * (build_enum_rank) and the multi-key comparator materialize strings,
+/* Sort over a FILE-domain SYM key (ops/sort.c): both the lex ranks
+ * (build_sym_rank) and the multi-key comparator read strings,
  * which must come from the COLUMN's domain.  With the divergent fixture
  * the legacy global resolution ranks the two symbols in the WRONG order
  * (file cells resolve to the swapped global strings), leaving the rows

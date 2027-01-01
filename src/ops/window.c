@@ -1417,21 +1417,21 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
              * fallback (same as any other can_radix=false case) rather
              * than failing the query. */
             ray_t* radix_arrs_hdr = NULL;
-            uint32_t** enum_ranks = NULL;
+            const ray_sym_rank_t** enum_ranks = NULL;
             int64_t* mins = NULL;
             int64_t* maxs = NULL;
             char* radix_arrs_base = (char*)scratch_calloc(&radix_arrs_hdr,
-                (size_t)n_sort * (sizeof(uint32_t*) + 2 * sizeof(int64_t)));
+                (size_t)n_sort * (sizeof(ray_sym_rank_t*) + 2 * sizeof(int64_t)));
             if (!radix_arrs_base) {
                 can_radix = false;
             } else {
-                enum_ranks = (uint32_t**)radix_arrs_base;
+                enum_ranks = (const ray_sym_rank_t**)radix_arrs_base;
                 mins = (int64_t*)(enum_ranks + n_sort);
                 maxs = mins + n_sort;
 
                 for (uint32_t k = 0; k < n_sort; k++) {
                     if (RAY_IS_SYM(sort_vecs[k]->type)) {
-                        enum_ranks[k] = build_enum_rank(sort_vecs[k], nrows,
+                        enum_ranks[k] = build_sym_rank(sort_vecs[k], nrows,
                                                          &win_enum_rank_hdrs[k]);
                         if (!enum_ranks[k]) { can_radix = false; break; }
                     }
@@ -1565,7 +1565,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                             uint8_t cattrs = col->attrs;
                             for (int64_t i = 0; i < nrows; i++) {
                                 uint32_t raw = (uint32_t)ray_read_sym(cdata, i, ctype, cattrs);
-                                int64_t v = (int64_t)enum_ranks[k][raw];
+                                int64_t v = (int64_t)ray_sym_rank_of(enum_ranks[k], raw);
                                 if (v < kmin) kmin = v;
                                 if (v > kmax) kmax = v;
                             }
@@ -1711,16 +1711,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 /* a cancelled round leaves its output unwritten: stop, as
                  * the check after the sort answers cancel */
                 while (run_size < nrows && !pool_cancelled(pool)) {
-                    int64_t n_pairs = (nrows + 2 * run_size - 1) / (2 * run_size);
-                    sort_merge_ctx_t mctx = {
-                        .cmp_ctx = &cmp_ctx, .src = src, .dst = dst,
-                        .nrows = nrows, .run_size = run_size,
-                    };
-                    if (n_pairs > 1)
-                        ray_pool_dispatch_n(pool, sort_merge_fn, &mctx,
-                                            (uint32_t)n_pairs);
-                    else
-                        sort_merge_fn(&mctx, 0, 0, n_pairs);
+                    sort_merge_pass(pool, &cmp_ctx, src, dst, nrows, run_size);
                     int64_t* t = src; src = dst; dst = t;
                     run_size *= 2;
                 }

@@ -21,3 +21,14 @@
 (asc ["short" "this_is_a_long_string"]) -- ["short" "this_is_a_long_string"]
 ;; all-empty strings
 (asc ["" "" ""]) -- ["" "" ""]
+
+;; Strings that share their first 32 bytes (the packed sort key) and differ
+;; in length, the shorter one first in row order: the tail decides, not the
+;; length ("<32 bytes>zz" > "<32 bytes>aaa").  The already-sorted shortcut
+;; must not take the length order for a sorted run.
+(set P32 "0123456789abcdef0123456789abcdef")
+(set SL (as 'STR (concat (list (concat P32 "zz") (concat P32 "aaa")) (map (fn [i] (format "c%" (+ 1000 i))) (til 98)))))
+(at (asc SL) 0) -- "0123456789abcdef0123456789abcdefaaa"
+(at (desc SL) 99) -- "0123456789abcdef0123456789abcdefaaa"
+(take (iasc SL) 2) -- [1 0]
+(at (idesc SL) [98 99]) -- [0 1]

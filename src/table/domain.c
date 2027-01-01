@@ -1451,6 +1451,9 @@ static bool dom_index_image(ray_sym_domain_t* d, int64_t count) {
  * already-published slot without re-materializing.  Runtime-appended slots
  * (pos >= base_count) are set at append time and never NULL.  Returns NULL
  * on arena OOM. */
+static _Atomic(int64_t) g_dom_materialized;   /* test hook: file entries made atoms */
+int64_t ray_sym_domain_test_materialized(void) { return atomic_load(&g_dom_materialized); }
+
 static ray_t* dom_atom_at_locked(ray_sym_domain_t* d, int64_t pos) {
     ray_t* a = dom_slot_get(atomic_load_explicit(&d->atoms, memory_order_relaxed), pos);
     if (a) return a;
@@ -1463,6 +1466,7 @@ static ray_t* dom_atom_at_locked(ray_sym_domain_t* d, int64_t pos) {
     if (ray_sym_has_nul((const char*)p, slen))
         atomic_store_explicit(&d->nul_seen, true, memory_order_relaxed);
     if (!dom_slot_set_locked(d, pos, a)) return NULL;
+    atomic_fetch_add_explicit(&g_dom_materialized, 1, memory_order_relaxed);
     return a;
 }
 

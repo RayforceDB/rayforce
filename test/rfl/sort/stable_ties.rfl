@@ -39,3 +39,19 @@
 (set ST (table [k v] (list (MK 100 4) (til 100))))
 (at (at (xasc ST 'k) 'v) (til 4)) -- [0 4 8 12]
 (at (at (xdesc ST 'k) 'v) (til 4)) -- [3 7 11 15]
+
+;; --- more than 16 keys: the comparator merge sort, whose rounds merge in
+;; parallel along merge paths (every pair of runs cut into pieces by co-rank)
+(set NM 30000)
+(set TM (table [m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 row] (list (% (* (til NM) 3) 7) (% (* (til NM) 5) 2) (% (* (til NM) 7) 4) (% (* (til NM) 11) 2) (% (* (til NM) 13) 3) (% (* (til NM) 17) 2) (% (* (til NM) 19) 2) (% (* (til NM) 23) 3) (% (* (til NM) 29) 2) (% (* (til NM) 31) 2) (% (* (til NM) 37) 2) (% (* (til NM) 41) 3) (% (* (til NM) 43) 2) (% (* (til NM) 47) 2) (% (* (til NM) 53) 2) (% (* (til NM) 59) 2) (% (* (til NM) 61) 5) (til NM))))
+;; oracle: stable single-key grades from the last key to the first
+(set om_up (fn [] (let p (iasc (at TM 'm16))) (let p (at p (iasc (at (at TM 'm15) p)))) (let p (at p (iasc (at (at TM 'm14) p)))) (let p (at p (iasc (at (at TM 'm13) p)))) (let p (at p (iasc (at (at TM 'm12) p)))) (let p (at p (iasc (at (at TM 'm11) p)))) (let p (at p (iasc (at (at TM 'm10) p)))) (let p (at p (iasc (at (at TM 'm9) p)))) (let p (at p (iasc (at (at TM 'm8) p)))) (let p (at p (iasc (at (at TM 'm7) p)))) (let p (at p (iasc (at (at TM 'm6) p)))) (let p (at p (iasc (at (at TM 'm5) p)))) (let p (at p (iasc (at (at TM 'm4) p)))) (let p (at p (iasc (at (at TM 'm3) p)))) (let p (at p (iasc (at (at TM 'm2) p)))) (let p (at p (iasc (at (at TM 'm1) p)))) (let p (at p (iasc (at (at TM 'm0) p)))) p))
+(set om_down (fn [] (let p (idesc (at TM 'm16))) (let p (at p (idesc (at (at TM 'm15) p)))) (let p (at p (idesc (at (at TM 'm14) p)))) (let p (at p (idesc (at (at TM 'm13) p)))) (let p (at p (idesc (at (at TM 'm12) p)))) (let p (at p (idesc (at (at TM 'm11) p)))) (let p (at p (idesc (at (at TM 'm10) p)))) (let p (at p (idesc (at (at TM 'm9) p)))) (let p (at p (idesc (at (at TM 'm8) p)))) (let p (at p (idesc (at (at TM 'm7) p)))) (let p (at p (idesc (at (at TM 'm6) p)))) (let p (at p (idesc (at (at TM 'm5) p)))) (let p (at p (idesc (at (at TM 'm4) p)))) (let p (at p (idesc (at (at TM 'm3) p)))) (let p (at p (idesc (at (at TM 'm2) p)))) (let p (at p (idesc (at (at TM 'm1) p)))) (let p (at p (idesc (at (at TM 'm0) p)))) p))
+(all (== (at (xasc TM [m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16]) 'row) (om_up))) -- true
+(all (== (at (xdesc TM [m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16]) 'row) (om_down))) -- true
+;; sixteen keys tied on every row, the last one alternating: unsorted in
+;; both directions, so the merge sort runs; each half keeps the row order
+(set TZ (table [m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 row] (list (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 1) (% (til NM) 2) (til NM))))
+(set evens (* 2 (til 15000)))
+(all (== (at (xasc TZ [m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16]) 'row) (concat evens (+ evens 1)))) -- true
+(all (== (at (xdesc TZ [m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16]) 'row) (concat (+ evens 1) evens))) -- true
