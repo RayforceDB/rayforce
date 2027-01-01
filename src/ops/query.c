@@ -58933,9 +58933,12 @@ static ray_t* select_stream_group_in(ray_t* dict, bool direct) {
         if (wcalls + n * (sel + most) <= (double)real) return NULL;
         double share = 1.0, mixed = 0;
         if (where) {
+            /* its columns, all among cols; a where: that reads none (a
+             * global's test) samples over the first, for the rows */
             int64_t wcols[SG_MAX_COLS];
             int nw = 0;
-            if (!sg_cols(where, tbl, wcols, &nw, 0)) return NULL;
+            (void)sg_cols(where, tbl, wcols, &nw, 0);
+            if (nw == 0) wcols[nw++] = cols[0];
             share = sg_where_share(tbl, wcols, nw, where, &mixed);
             if (share < 0) return NULL;
         }

@@ -9586,11 +9586,11 @@ static bool agg_radix_may_wave(int64_t n_in, uint32_t n_parts, size_t rec, size_
  * slots, agg_radix_slice_group_bytes), at most half of it.  A later slice
  * reuses the first one's payload and ids, so it is never longer; what it
  * adds is its new groups, at the rate of new groups a row the slices
- * before found, within half the room left then.  A slice is never shorter than 128 rows
- * a partition (a phase 2 over fewer rows costs more in its tables and
- * tasks than it saves), than 64K rows, nor than a 64th of the input: past
- * the room, the passes stay few.  Unknown RAM (no watermark): one pass, as
- * before. */
+ * before found, within half the room left then.  A slice is never
+ * shorter than 128 rows a partition (a phase 2 over fewer rows costs more
+ * in its tables and tasks than it saves), than 64K rows, nor than a 64th
+ * of the input: past the room, the passes stay few.  Unknown RAM (no
+ * watermark): one pass, as before. */
 #define AGG_RADIX_SLICE_MIN_ROWS ((int64_t)1 << 16)
 #define AGG_RADIX_SLICE_PART_ROWS 128
 #define AGG_RADIX_SLICE_MAX 64

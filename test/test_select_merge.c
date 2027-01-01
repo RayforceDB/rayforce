@@ -544,7 +544,7 @@ static test_result_t test_select_stream_direct(void) {
  * answer the one as written. */
 static test_result_t test_select_stream_room(void) {
     ray_t* r = ray_eval_str("(do (set j (til 2200000)) (set R (table [k u s] (list (% j 7) (% (* j 13) 50021)"
-                            " (as 'SYM (as 'STR (% j 1000)))))) 0)");
+                            " (as 'SYM (as 'STR (% j 1000)))))) (set flag 1) 0)");
     TEST_ASSERT(r && !RAY_IS_ERR(r), "room fixture"); drop(r);
     static const char* const queries[] = {
         /* a computed key, 8 bytes a row: 17.6 MB */
@@ -593,6 +593,15 @@ static test_result_t test_select_stream_room(void) {
         { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 5002) asc: m}", INT64_C(12) << 20, false },
         { "{from: R by: {m: (if (> u 5) \"big\" \"small\")} c: (count u) where: (< u 45019) asc: m}",
           INT64_C(8) << 20, true },
+        /* between a quarter and a half kept, gathered or not as the rows
+         * lie: the larger, at 40% the gathered 21.1 MB over the key's 17.6,
+         * and 5.3 (past 24 MB, within 32) */
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 20008) asc: m}", INT64_C(24) << 20, true },
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 20008) asc: m}", INT64_C(32) << 20, false },
+        /* a where: that reads no column, a global's test: every row or
+         * none, sampled over a column of the table */
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (== flag 1) asc: m}", INT64_C(4) << 20, true },
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (== flag 2) asc: m}", INT64_C(4) << 20, false },
     };
     for (size_t i = 0; i < sizeof(shares) / sizeof(shares[0]); i++) {
         ray_stream_test_room(shares[i].room);
@@ -600,7 +609,7 @@ static test_result_t test_select_stream_room(void) {
         ray_stream_test_room(0);
         if (res.status != TEST_PASS) return res;
     }
-    r = ray_eval_str("(do (set j 0) (set R 0) 0)");
+    r = ray_eval_str("(do (set j 0) (set R 0) (set flag 0) 0)");
     drop(r);
     PASS();
 }
