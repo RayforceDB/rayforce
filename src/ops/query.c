@@ -37928,6 +37928,58 @@ static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, in
     return done;
 }
 
+/* Many groups — the result's keys a table far past the caches, a miss to
+ * memory a row for the map above — count by key partitions instead
+ * (ray_cd_keyed): each partition's groups map through a table of their own,
+ * every count distinct in one read of the rows.  By UserID, two count
+ * distincts: over 100 M rows (17.6 M groups, 4 workers) 4.3 s through the
+ * map, 2.2 s here; over 1 B rows (176 M groups, 16 workers) the select took
+ * 82 s, 31 s here.  Fewer groups gain too (100 M rows, 4 workers, two count
+ * distincts: 78 600 groups 5.3 s against 2.0, 188 000 groups 3.9 s against
+ * 2.5, 626 000 groups 3.1 s against 2.5); under 65536 the bounded kernel's
+ * group table fits the caches and keeps them. */
+#define CD_KEYED_GROUPS (INT64_C(1) << 16)
+
+/* Count every non-agg (cd_map_scatter_ok) per group of `result` by key
+ * partitions: up to two keys and four non-aggs, CD_KEYED_GROUPS groups or
+ * more.  The columns appended to *result, true; false with nothing changed
+ * when not served; an error in *err. */
+static bool cd_scatter_by_key(ray_t* tbl, ray_t** result, const int64_t* ids, int nk,
+                              ray_t** nonagg_exprs, int64_t* nonagg_names, int64_t n_nonaggs,
+                              ray_t* sel, int64_t nrows, int64_t n_groups, ray_t** err) {
+    *err = NULL;
+    if (nk > 2 || n_nonaggs > 4 || n_groups < CD_KEYED_GROUPS) return false;
+    ray_t* kc[2];
+    ray_t* gk[2];
+    ray_t* vc[4];
+    ray_t* outs[4] = { NULL, NULL, NULL, NULL };
+    for (int k = 0; k < nk; k++) {
+        kc[k] = cd_enc_slot(tbl, ids[k]);
+        if (!kc[k]) kc[k] = ray_table_col(tbl, ids[k]);
+        if (kc[k] && RAY_IS_ERR(kc[k])) { *err = kc[k]; return false; }   /* the query's error */
+        if (!kc[k]) return false;
+        gk[k] = ray_table_col(*result, ids[k]);   /* the result's key, in memory */
+    }
+    for (int64_t ni = 0; ni < n_nonaggs; ni++) {
+        vc[ni] = cd_bounded_src_col(tbl, match_count_distinct(nonagg_exprs[ni], tbl));
+        if (vc[ni] && RAY_IS_ERR(vc[ni])) { *err = vc[ni]; return false; }
+        if (!vc[ni]) return false;
+    }
+    int rc = ray_cd_keyed(tbl, kc, gk, nk, n_groups, vc, (int)n_nonaggs, sel, nrows, outs, err);
+    if (rc <= 0) return false;
+    ray_profile_tick("count-distinct: keyed partitions");
+    bool done = true;
+    for (int64_t ni = 0; ni < n_nonaggs; ni++) {
+        if (done) {
+            ray_t* r = ray_table_add_col(*result, nonagg_names[ni], outs[ni]);
+            if (RAY_IS_ERR(r)) { *err = r; *result = NULL; done = false; }
+            else *result = r;
+        }
+        ray_release(outs[ni]);
+    }
+    return done;
+}
+
 /* Forward declarations for eval-level groupby fallback */
 
 /* R8: cheap predicate for whether atom_broadcast_vec can handle this
@@ -95032,8 +95084,9 @@ by_dict_done:
             }
 
             /* A single-file encoded key is handed to the bounded count as
-             * its slot (read by range) and decoded only for the slices. */
-            ray_t* key_enc = mk_nk <= 1 ? cd_enc_slot(tbl, ks) : NULL;
+             * its slot (read by range) and decoded only for the slices (or,
+             * the first of a composite, for the routes past the keyed one). */
+            ray_t* key_enc = cd_enc_slot(tbl, ks);
             ray_col_meta_t key_em;
             ray_t* orig_key = key_enc ? key_enc : ray_table_col(tbl, ks);
             ray_t* grp_key  = (orig_key && RAY_IS_ERR(orig_key)) ? orig_key : ray_table_col(result, ks);
@@ -95050,6 +95103,23 @@ by_dict_done:
             }
 
             if (n_groups > 0 && nrows > 0) {
+                /* Every non-agg a count(distinct col) over many groups:
+                 * counted by key partitions, every count in one read. */
+                if ((mk_nk <= 2) &&
+                    cd_map_scatter_ok(nonagg_exprs, n_nonaggs, tbl, saved_selection,
+                                      nrows, n_groups)) {
+                    ray_t* cd_err = NULL;
+                    bool counted = cd_scatter_by_key(tbl, &result,
+                        mk_nk > 1 ? (const int64_t*)ray_data(by_expr) : &ks,
+                        mk_nk > 1 ? (int)mk_nk : 1, nonagg_exprs, nonagg_names, n_nonaggs,
+                        saved_selection, nrows, n_groups, &cd_err);
+                    if (cd_err) {
+                        if (result) ray_release(result);
+                        ray_release(tbl);
+                        scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return cd_err;
+                    }
+                    if (counted) goto nonagg_done;
+                }
                 /* Every non-agg a count(distinct col) over one key: count
                  * them in bounded memory from the key column itself, with
                  * no row map, no slices and no flattened parted columns. */

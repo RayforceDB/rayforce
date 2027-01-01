@@ -7402,6 +7402,290 @@ static test_result_t test_cd_group_map_parted_value(void) {
     PASS();
 }
 
+/* Every count distinct of query q (its output names u0..) against the
+ * distinct (key, value) rows of the projected table counted per key: the
+ * same groups, sorted by the keys, equal counts.  *groups receives the
+ * groups, *one and *many whether a count of 1 and one past 1 were met. */
+static int cdk_bad_col;   /* the column the last cdk_same found different */
+
+static bool cdk_same(const char* q, const char* by, const char* proj, const char* where,
+                     const char* const* vals, int nv, int64_t* groups, bool* one, bool* many) {
+    cdk_bad_col = -1;
+    char qs[512];
+    snprintf(qs, sizeof(qs), "(set CKr (xasc %s %s))", q, by);
+    ray_t* got = ray_eval_str(qs);
+    bool ok = got && !RAY_IS_ERR(got);
+    if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+    for (int j = 0; j < nv && ok; j++) {
+        char ws[512], gs[64];
+        snprintf(ws, sizeof(ws), "(at (xasc (select {from: (distinct (select {from: KP %s v: %s%s})) by: %s u: (count v)}) %s) 'u)",
+                 proj, vals[j], where, by, by);
+        snprintf(gs, sizeof(gs), "(at CKr 'u%d)", j);
+        ray_t* want = ray_eval_str(ws);
+        ray_t* have = ray_eval_str(gs);
+        ok = want && !RAY_IS_ERR(want) && want->type == RAY_I64 && have && !RAY_IS_ERR(have) &&
+             have->type == RAY_I64 && have->len == want->len &&
+             memcmp(ray_data(have), ray_data(want), (size_t)want->len * sizeof(int64_t)) == 0;
+        if (!ok) cdk_bad_col = j;
+        if (ok) {
+            *groups = want->len;
+            for (int64_t g = 0; g < want->len; g++) {
+                int64_t u = ((const int64_t*)ray_data(want))[g];
+                if (u == 1) *one = true;
+                if (u > 1) *many = true;
+            }
+        }
+        if (want && RAY_IS_ERR(want)) ray_error_free(want); else if (want) ray_release(want);
+        if (have && RAY_IS_ERR(have)) ray_error_free(have); else if (have) ray_release(have);
+    }
+    return ok;
+}
+
+/* Every non-agg a count(distinct col) over 65536 groups and more:
+ * counted by key partitions (ray_cd_keyed), each query ticking the route
+ * once, and every count equal to the distinct (key, value) rows of the
+ * projected table counted per key — one key (with a null group) and two
+ * (an I64 and a DATE), wide I64 values with nulls, I16 and DATE values, a
+ * where:, four count distincts of one select, a SYM key with SYM and F64
+ * values (NaNs of two payloads, -0.0 and 0.0).  Keyed [b a], most groups
+ * of a partition share their first key cell with others there, so a group
+ * is told by both cells.  Row 0 is key 0, value 0 and nowhere else: a pair
+ * the first row of a task brings, whatever the task's cache of pairs seen a
+ * moment ago starts as.  Under a budget far below the sets the partitions
+ * take several rounds (as many as CDB_MAX_ROUNDS and the one the projection
+ * may add), with the same counts; and over the table stored encoded, its
+ * columns past the kept budget, the kernel reads keys and values by range.
+ * Over a parted table
+ * the key is a parted I64 or SYM (and the partition date, a MAPCOMMON
+ * key, with an I64 takes another route, the counts the same).  A key holding most rows declines the route (its partition would
+ * be one worker's), from the first rows or after the budget has trimmed
+ * its partition, and the counts stay those of the oracle; a table sorted
+ * by its key, a chunk all of one key holding a tenth of the rows, keeps
+ * the route.  Run at 4 workers;
+ * the pool is put back before any assert. */
+static test_result_t test_cd_keyed_partitions(void) {
+#ifndef RAY_OS_WINDOWS
+    int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
+    ray_pool_destroy();
+    bool pool_ok = ray_pool_init_total(4) == RAY_OK;
+    {   /* f: NaNs of two payloads, -0.0 and 0.0 among a few values; fo
+         * the same values as count distinct tells them (one NaN, 0.0 for
+         * -0.0), the oracle's */
+        ray_t* f = ray_vec_new(RAY_F64, 400000);
+        ray_t* fo = ray_vec_new(RAY_F64, 400000);
+        f->len = fo->len = 400000;
+        for (int64_t i = 0; i < 400000; i++) {
+            uint64_t u;
+            double d = (double)((i / 7) % 5) * 0.5;
+            memcpy(&u, &d, 8);
+            if (i % 13 == 0) u = UINT64_C(0x8000000000000000);
+            else if (i % 13 == 1) u = 0;
+            else if (i % 17 == 0) u = UINT64_C(0x7ff8000000000000);
+            else if (i % 19 == 0) u = UINT64_C(0x7ff8000000000001);
+            memcpy(&((double*)ray_data(f))[i], &u, 8);
+            if (u == UINT64_C(0x8000000000000000)) u = 0;
+            if (u == UINT64_C(0x7ff8000000000001)) u = UINT64_C(0x7ff8000000000000);
+            memcpy(&((double*)ray_data(fo))[i], &u, 8);
+        }
+        ray_env_set(ray_sym_intern("cdkf", 4), f);
+        ray_env_set(ray_sym_intern("cdkfo", 5), fo);
+        ray_release(f);
+        ray_release(fo);
+    }
+    ray_t* r = pool_ok ? ray_eval_str(
+        "(do (set i (til 400000))"
+        " (set KP (table [a b v w x z s sv f fo] (list (if (== (% i 1009) 5) 0N (% (* i 7919) 160001))"
+        "   (as 'DATE (% (div i 7) 3)) (% (div i 1000) 3) (if (== (% i 7) 3) 0N (* (% i 4) 1000000007))"
+        "   (as 'I16 (% i 5)) (div i 160001) (as 'SYM (as 'STR (% (* i 6007) 160001)))"
+        "   (as 'SYM (as 'STR (+ 5000000 (% (div i 3) 3000)))) cdkf cdkfo)))"
+        " (set i 0) (set cdkf 0) (set cdkfo 0) 0)") : NULL;
+    bool setup_ok = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    static const char* const v2[] = { "v", "w" };
+    static const char* const v1[] = { "w" };
+    static const char* const v4[] = { "v", "w", "x", "b" };
+    static const char* const vz[] = { "z", "x" };
+    static const char* const vsf[] = { "sv", "fo" };
+    static const struct { const char* q; const char* by; const char* proj; const char* where;
+                          const char* const* vals; int nv; } qs[] = {
+        { "(select {from: KP by: a n: (count v) u0: (count (distinct v)) u1: (count (distinct w))})",
+          "'a", "a: a", "", v2, 2 },
+        { "(select {from: KP by: [a b] n: (count x) u0: (count (distinct w))})",
+          "[a b]", "a: a b: b", "", v1, 1 },
+        { "(select {from: KP by: [b a] n: (count x) u0: (count (distinct w)) where: (> x 0)})",
+          "[b a]", "b: b a: a", " where: (> x 0)", v1, 1 },
+        { "(select {from: KP by: a s: (sum x) u0: (count (distinct v)) u1: (count (distinct w)) u2: (count (distinct x)) u3: (count (distinct b))})",
+          "'a", "a: a", "", v4, 4 },
+        { "(select {from: KP by: a n: (count z) u0: (count (distinct z)) u1: (count (distinct x))})",
+          "'a", "a: a", "", vz, 2 },
+        { "(select {from: KP by: s n: (count v) u0: (count (distinct sv)) u1: (count (distinct f))})",
+          "'s", "s: s", "", vsf, 2 },
+    };
+    enum { NQ = sizeof(qs) / sizeof(qs[0]) };
+    bool same[3][NQ];
+    int ticks[3][NQ], rounds[3][NQ], bad[3][NQ];
+    int64_t groups[NQ];
+    bool one[NQ], many[NQ];
+    memset(same, 0, sizeof(same));
+    memset(groups, 0, sizeof(groups));
+    memset(one, 0, sizeof(one));
+    memset(many, 0, sizeof(many));
+    bool enc_ok = false;
+    /* mode 0: in memory; 1: under a budget far below the sets; 2: stored
+     * encoded, read by range */
+    for (int mode = 0; mode < 3 && setup_ok; mode++) {
+        if (mode == 2) {
+            r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_cdk\")"
+                " (.db.splayed.set \"/tmp/rf_agg_contract_cdk/t/\" KP {compress: true})"
+                " (set KM KP) (set KP (.db.splayed.get \"/tmp/rf_agg_contract_cdk/t/\")) 0)"));
+            enc_ok = r && !RAY_IS_ERR(r);
+            if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+            ray_t* T = enc_ok ? ray_eval_str("KP") : NULL;
+            ray_col_meta_t m;
+            enc_ok = T && !RAY_IS_ERR(T) && ray_table_col_meta(T, ray_sym_intern("a", 1), &m) && m.enc &&
+                     ray_table_col_meta(T, ray_sym_intern("w", 1), &m) && m.enc;
+            if (T && RAY_IS_ERR(T)) ray_error_free(T); else if (T) ray_release(T);
+            if (!enc_ok) break;
+            ray_enccol_test_kept_limit(4096);   /* no column's decode is kept: read by range */
+        }
+        for (int k = 0; k < NQ; k++) {
+            int64_t watermark = ray_heap_anon_watermark();
+            if (mode == 1)
+                ray_heap_set_anon_watermark(ray_heap_anon_committed() - ray_heap_anon_reusable() + (INT64_C(2) << 20));
+            if (mode == 2) ray_enccol_cache_trim();
+            g_ray_profile.active = true;
+            char qs1[512];
+            snprintf(qs1, sizeof(qs1), "(set CKg %s)", qs[k].q);
+            ray_t* g = ray_eval_str(qs1);
+            ticks[mode][k] = cdb_ticks("count-distinct: keyed partitions");
+            rounds[mode][k] = cdb_ticks("count-distinct: keyed round");
+            g_ray_profile.active = false;
+            g_ray_profile.n = 0;
+            ray_heap_set_anon_watermark(watermark);
+            if (g && RAY_IS_ERR(g)) ray_error_free(g); else if (g) ray_release(g);
+            ray_enccol_test_kept_limit(0);
+            if (mode == 2) {   /* the oracle over the rows in memory */
+                r = ray_eval_str("(do (set KE KP) (set KP KM) 0)");
+                if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+            }
+            same[mode][k] = cdk_same("CKg", qs[k].by, qs[k].proj, qs[k].where, qs[k].vals, qs[k].nv,
+                                     &groups[k], &one[k], &many[k]);
+            bad[mode][k] = cdk_bad_col;
+            if (mode == 2) {
+                r = ray_eval_str("(do (set KP KE) (set KE 0) 0)");
+                if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+                ray_enccol_test_kept_limit(4096);
+            }
+        }
+    }
+    ray_enccol_test_kept_limit(0);
+    /* a parted table (a SYM key; the partition date, a MAPCOMMON key,
+     * groups by partition, not by this route);
+     * then a key holding most rows, at once and only after the first
+     * round's trims; and a table sorted by its key, its last chunk short */
+    static const char* const vws[] = { "w", "sv" };
+    static const char* const vwf[] = { "w", "fo" };
+    static const char* const vwv[] = { "w", "v" };
+    enum { KEYED, DECLINED, DECLINED_TRIMMED, ANY };
+    static const struct { const char* setup; const char* q; const char* by; const char* proj;
+                          const char* const* vals; int nv; int want; bool tight; } xs[] = {
+        { NULL, "(select {from: KP by: a n: (count v) u0: (count (distinct w)) u1: (count (distinct sv))})",
+          "'a", "a: a", vws, 2, KEYED, false },
+        { NULL, "(select {from: KP by: [date a] n: (count v) u0: (count (distinct w)) u1: (count (distinct f))})",
+          "[date a]", "date: date a: a", vwf, 2, ANY, false },   /* counted per partition */
+        { NULL, "(select {from: KP by: s n: (count v) u0: (count (distinct w)) u1: (count (distinct v))})",
+          "'s", "s: s", vwv, 2, KEYED, false },
+        /* key 0 on 1 M of the 1.07 M rows */
+        { "(do (set i (til 1070000)) (set KP (table [k v w] (list (if (< i 70000) i 0) i (% i 1000)))) (set i 0) 0)",
+          "(select {from: KP by: k n: (count v) u0: (count (distinct v)) u1: (count (distinct w))})",
+          "'k", "k: k", v2, 2, DECLINED, false },
+        /* 150 000 keys over the first 500 000 rows, then key 150179 on
+         * the 700 000 left: the budget trims partitions before it comes,
+         * from the top, and its partition is the top one (63 of 64 at 4
+         * workers and 150 001 groups) */
+        { "(do (set i (til 1200000)) (set KP (table [k v w] (list (if (< i 500000) (+ 1 (% i 150000)) 150179) i (% i 1000)))) (set i 0) 0)",
+          "(select {from: KP by: k n: (count v) u0: (count (distinct v)) u1: (count (distinct w))})",
+          "'k", "k: k", v2, 2, DECLINED_TRIMMED, true },
+        /* sorted by the key: key 0 on the first 100 000 rows (a chunk of
+         * its rows alone under the budget, a tenth of the table), then
+         * ten rows a key, the last key three */
+        { "(do (set i (til 1100003)) (set KP (table [k v w] (list (if (< i 100000) 0 (+ 1 (div (- i 100000) 10))) (% i 7) (% (* i 7919) 1000003)))) (set i 0) 0)",
+          "(select {from: KP by: k n: (count v) u0: (count (distinct v)) u1: (count (distinct w))})",
+          "'k", "k: k", v2, 2, KEYED, true },
+    };
+    enum { NX = sizeof(xs) / sizeof(xs[0]) };
+    bool xsame[NX];
+    int xticks[NX], xdecl[NX], xtrim[NX], xbad[NX];
+    bool xset[NX];
+    memset(xsame, 0, sizeof(xsame));
+    memset(xset, 0, sizeof(xset));
+    bool parted_ok = false;
+    if (enc_ok) {
+        r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_cdkp\")"
+            " (.db.splayed.set \"/tmp/rf_agg_contract_cdkp/2024.01.01/t/\" (take KM 200000) \"/tmp/rf_agg_contract_cdkp/.sym\")"
+            " (.db.splayed.set \"/tmp/rf_agg_contract_cdkp/2024.01.02/t/\" (take KM -200000) \"/tmp/rf_agg_contract_cdkp/.sym\")"
+            " (set KP (.db.parted.get \"/tmp/rf_agg_contract_cdkp/\" 't)) 0)"));
+        parted_ok = r && !RAY_IS_ERR(r);
+        if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    }
+    for (int k = 0; k < NX && parted_ok; k++) {
+        xset[k] = true;
+        if (xs[k].setup) {
+            r = ray_eval_str(xs[k].setup);
+            xset[k] = r && !RAY_IS_ERR(r);
+            if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+        }
+        int64_t watermark = ray_heap_anon_watermark();
+        if (xs[k].tight)
+            ray_heap_set_anon_watermark(ray_heap_anon_committed() - ray_heap_anon_reusable() + (INT64_C(2) << 20));
+        g_ray_profile.active = true;
+        char qs1[512];
+        snprintf(qs1, sizeof(qs1), "(set CKg %s)", xs[k].q);
+        ray_t* g = ray_eval_str(qs1);
+        xticks[k] = cdb_ticks("count-distinct: keyed partitions");
+        xdecl[k] = cdb_ticks("count-distinct: keyed partitions declined, one key dominates");
+        xtrim[k] = cdb_ticks("count-distinct: keyed partitions left to the next round");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        ray_heap_set_anon_watermark(watermark);
+        if (g && RAY_IS_ERR(g)) ray_error_free(g); else if (g) ray_release(g);
+        int64_t xg = 0;
+        bool o1 = false, o2 = false;
+        xsame[k] = cdk_same("CKg", xs[k].by, xs[k].proj, "", xs[k].vals, xs[k].nv, &xg, &o1, &o2);
+        xbad[k] = cdk_bad_col;
+    }
+    r = ray_eval_str(ray_test_tmp("(do (set KP 0) (set KM 0) (set CKg 0) (set CKr 0) (.sys.exec \"rm -rf /tmp/rf_agg_contract_cdk /tmp/rf_agg_contract_cdkp\") 0)"));
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_error_clear();
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total((uint32_t)cores), RAY_OK);
+    TEST_ASSERT_TRUE(pool_ok);
+    TEST_ASSERT_TRUE(setup_ok);
+    TEST_ASSERT_TRUE(enc_ok);
+    for (int mode = 0; mode < 3; mode++)
+        for (int k = 0; k < NQ; k++) {
+            TEST_ASSERT_FMT(ticks[mode][k] == 1 &&
+                            (mode == 1 ? rounds[mode][k] >= 2 && rounds[mode][k] <= 4 : rounds[mode][k] == 1),
+                            "mode %d query %d: %d keyed routes, %d rounds", mode, k, ticks[mode][k], rounds[mode][k]);
+            TEST_ASSERT_FMT(same[mode][k], "mode %d query %d: counts differ (u%d)", mode, k, bad[mode][k]);
+        }
+    for (int k = 0; k < NQ; k++)
+        TEST_ASSERT_FMT(groups[k] > 65536 && one[k] && many[k],
+                        "query %d: %lld groups, counts of 1 %d, past 1 %d", k, (long long)groups[k], one[k], many[k]);
+    TEST_ASSERT_TRUE(parted_ok);
+    for (int k = 0; k < NX; k++) {
+        TEST_ASSERT_FMT(xset[k], "query x%d: setup failed", k);
+        TEST_ASSERT_FMT(xs[k].want == ANY ||
+                        (xs[k].want == KEYED ? xticks[k] == 1 && xdecl[k] == 0
+                                             : xticks[k] == 0 && xdecl[k] == 1 &&
+                                               (xs[k].want == DECLINED || xtrim[k] >= 1)),
+                        "query x%d: %d keyed routes, %d declined, %d trims", k, xticks[k], xdecl[k], xtrim[k]);
+        TEST_ASSERT_FMT(xsame[k], "query x%d: counts differ (u%d)", k, xbad[k]);
+    }
+#endif
+    PASS();
+}
+
 /* A group key that reads its one SYM column only through strlen is
  * evaluated row by row, each length from the column's domain, where the
  * rows are not coded by value first (the derived key's per-value route,
@@ -9740,6 +10024,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_group_map_routes", test_cd_group_map_routes, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_lone_chunks", test_cd_group_map_lone_chunks, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_parted_value", test_cd_group_map_parted_value, contract_setup, contract_teardown },
+    { "agg_contract/cd_keyed_partitions", test_cd_keyed_partitions, contract_setup, contract_teardown },
     { "agg_contract/len_key_rowwise", test_len_key_rowwise, contract_setup, contract_teardown },
     { "agg_contract/cd_large_group_pool", test_cd_large_group_pool, contract_setup, contract_teardown },
     { "agg_contract/pool_elementwise_routes", test_pool_elementwise_routes, contract_setup, contract_teardown },
