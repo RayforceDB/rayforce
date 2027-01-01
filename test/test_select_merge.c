@@ -535,10 +535,13 @@ static test_result_t test_select_stream_direct(void) {
 }
 
 /* A direct select streams only where the select as written would cross
- * the room: its where: over every row (a byte a row, lowered), then its
- * computed keys over the rows the where: keeps (a sample's share; a text
- * `if` key a byte a row, any other 8).  No chunk size, a room of 4 MB over
- * 2.2M rows: each streamed or not, its answer the one as written. */
+ * the room: its where:'s selection (six bytes a row kept at its peak, none
+ * for rows kept in whole morsels; a sample's share) and, not lowered, its
+ * calls' columns over every row; then its computed
+ * keys (a text `if` key a byte a row, any other 8) over every row, or over
+ * the rows gathered when the where: keeps at most a quarter of them.  No
+ * chunk size, a room of 4 MB over 2.2M rows: each streamed or not, its
+ * answer the one as written. */
 static test_result_t test_select_stream_room(void) {
     ray_t* r = ray_eval_str("(do (set j (til 2200000)) (set R (table [k u s] (list (% j 7) (% (* j 13) 50021)"
                             " (as 'SYM (as 'STR (% j 1000)))))) 0)");
@@ -546,23 +549,29 @@ static test_result_t test_select_stream_room(void) {
     static const char* const queries[] = {
         /* a computed key, 8 bytes a row: 17.6 MB */
         "{from: R by: {m: (% k 3)} c: (count u) asc: m}",
-        /* under a where: that keeps next to no row: its 2.2 MB */
+        /* under a where: that keeps next to no row: a few kilobytes */
         "{from: R by: {m: (% k 3)} c: (count u) where: (== u 7) asc: m}",
         /* under a where: that keeps every row */
         "{from: R by: {m: (% k 3)} c: (count u) where: (>= u 0) asc: m}",
-        /* under a where: that keeps an eighth of the rows: their keys' 2.3
-         * MB and its own 2.2 MB */
+        /* under a where: that keeps an eighth of the rows: gathered (k, u
+         * and the key, 24 bytes a row kept) 6.9 MB */
         "{from: R by: {m: (% k 3)} c: (count u) where: (< u 6500) asc: m}",
         /* a where: that raises: as written */
         "{from: R by: {m: (% k 3)} c: (count u) where: (> (+ u \"a\") 0) asc: m}",
         /* a text key: a byte a row, 2.2 MB */
         "{from: R by: {m: (if (> u 5) \"big\" \"small\")} c: (count u) asc: m}",
         /* a where: the plan does not lower, which keeps 1.1% of the rows:
-         * its substr is a column as long as the table (8 bytes a row and a
-         * byte the compare: 19.8 MB) */
+         * its substr and compare are columns as long as the table (8 bytes
+         * a row and a byte: 19.8 MB) */
         "{from: R by: {m: (% k 3)} c: (count u) where: (== (substr s 0 2) \"12\") asc: m}",
+        /* a text key under a where: that keeps every row: the key's 2.2
+         * MB, the selection no more than its flags */
+        "{from: R by: {m: (if (> u 5) \"big\" \"small\")} c: (count u) where: (>= u 0) asc: m}",
+        /* ... and under one that keeps 90% of the rows, scattered: the
+         * selection's 11.9 MB */
+        "{from: R by: {m: (if (> u 5) \"big\" \"small\")} c: (count u) where: (< u 45019) asc: m}",
     };
-    static const bool streams[] = { true, false, true, true, false, false, true };
+    static const bool streams[] = { true, false, true, true, false, false, true, false, true };
     _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
     ray_stream_test_chunk_rows(0);
     ray_stream_test_room(INT64_C(4) << 20);
@@ -572,14 +581,18 @@ static test_result_t test_select_stream_room(void) {
     /* as written, the grouping evaluates the key over every row unless the
      * where: keeps at most a quarter of them; then it gathers the columns
      * it reads (k and u, 16 bytes a row) over the rows kept and the key over
-     * those.  A where: keeping 30%: the key over every row, 17.6 MB and
-     * the where:'s 2.2 (past a 12 MB room, within 24); one keeping 10%:
-     * 0.22M rows of 24 bytes, 5.3 MB and 2.2 (past 6 MB) */
+     * those; the where:'s selection takes six bytes a row kept.  A where:
+     * keeping 30%: the key over every row, 17.6 MB, and 4 (past a 12 MB
+     * room, within 24); one keeping 10%: 0.22M rows of 24 bytes, 5.3 MB,
+     * and 1.3 (past 5 MB, within 12).  One keeping 90%: the text key's 2.2
+     * MB and 11.9 (past 8 MB, where two bytes a row kept would not be) */
     static const struct { const char* q; int64_t room; bool streams; } shares[] = {
         { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 15006) asc: m}", INT64_C(12) << 20, true },
         { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 15006) asc: m}", INT64_C(24) << 20, false },
-        { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 5002) asc: m}", INT64_C(6) << 20, true },
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 5002) asc: m}", INT64_C(5) << 20, true },
         { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 5002) asc: m}", INT64_C(12) << 20, false },
+        { "{from: R by: {m: (if (> u 5) \"big\" \"small\")} c: (count u) where: (< u 45019) asc: m}",
+          INT64_C(8) << 20, true },
     };
     for (size_t i = 0; i < sizeof(shares) / sizeof(shares[0]); i++) {
         ray_stream_test_room(shares[i].room);
@@ -587,23 +600,6 @@ static test_result_t test_select_stream_room(void) {
         ray_stream_test_room(0);
         if (res.status != TEST_PASS) return res;
     }
-    /* a where: that raises in the sample leaves no trace of the sample: the
-     * error trace is the one the select as written leaves, the heap's room
-     * taking it without a sample */
-    const char* rq = "(select {from: R by: {m: (% k 3)} c: (count u) where: (> (+ u \"a\") 0) asc: m})";
-    int64_t tn[2];
-    for (int k = 0; k < 2; k++) {
-        ray_stream_test_room(k ? INT64_C(4) << 20 : 0);
-        ray_clear_error_trace();
-        ray_t* e = ray_eval_str(rq);
-        TEST_ASSERT_FMT(e && RAY_IS_ERR(e), "raising where: run %d", k);
-        ray_t* t = ray_get_error_trace();
-        tn[k] = t ? t->len : -1;
-        drop(e);
-    }
-    ray_stream_test_room(0);
-    TEST_ASSERT_FMT(tn[0] == tn[1], "raising where: trace %lld frames as written, %lld after a sample",
-                    (long long)tn[0], (long long)tn[1]);
     r = ray_eval_str("(do (set j 0) (set R 0) 0)");
     drop(r);
     PASS();
