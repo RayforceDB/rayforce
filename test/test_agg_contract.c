@@ -5830,7 +5830,7 @@ static test_result_t test_radix_slices(void) {
         "(select {from:rs_t by:[c v] sf:(sum f) dv:(dev w) n:(count v)})",
         "(select {from:rs_n by:[a b] n:(count w) sw:(sum w) sf:(sum f) mn:(min f)})",
         "(select {from:rs_n by:c n:(count f) sf:(sum f) af:(avg f) mx:(max w)})",
-        "(select {from:rs_t by:[a b c] n:(count b) sv:(sum v) where:(< w 1500)})",
+        "(select {from:rs_t by:[a b c] n:(count b) sv:(sum v) where:(< w 1600)})",
         "(select {from:rs_t by:[s a] n:(count a) sf:(sum f)})",
         "(select {from:rs_0 by:[a s] n:(count a) sv:(sum v) sf:(sum f)})",
         "(select {from:rs_0 by:c sf:(sum f) mn:(min w) where:(> w 100)})",
@@ -5896,26 +5896,48 @@ static test_result_t test_radix_slices(void) {
      * heaps, whose emptied pools stay mapped and counted.  The workers
      * cannot give them back inside the dispatch that allocates the groups
      * again; the slice plan gives them back first (ray_heap_make_room): with
-     * the watermark just over the committed memory, what it frees holds
-     * the 250k rows' one pass. */
+     * the watermark just over the committed memory, and this thread's heap
+     * with no empty pool to give, what the workers' heaps free holds the
+     * 250k rows' one pass. */
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(2), RAY_OK);
+    ray_t* many = ray_eval_str(
+        "(set rs_wi (til 4000000)) "
+        "(set rs_w (table [a] (list (% (* rs_wi 7919) 100000007)))) "
+        "(count (select {from:rs_w by:a n:(count a)}))");
+    TEST_ASSERT_NOT_NULL(many); TEST_ASSERT_FALSE(RAY_IS_ERR(many));
+    TEST_ASSERT_EQ_I(many->i64, 4000000);
+    ray_release(many);
     ray_heap_gc();
+    ray_heap_direct_cache_drain();
+    /* this thread's heap's free blocks held, so none of its pools is empty:
+     * what the plan gives back is the workers' (two of them, each with the
+     * pools of two million groups emptied) */
+    int64_t own = ray_heap_anon_reusable();
+    int64_t nhold = own / 2048 + 1;
+    void** hold = ray_alloc_raw((size_t)nhold * sizeof(void*));
+    TEST_ASSERT_NOT_NULL(hold);
+    for (int64_t h = 0; h < nhold; h++) hold[h] = ray_alloc_raw(2048);
     int64_t before = ray_heap_anon_committed();
     ray_heap_set_anon_watermark(before + 1);
     agg_route_reset();
     ray_t* wr = ray_eval_str(shapes[0]);
     agg_route_stats_t wst = agg_route_stats();
+    int64_t after = ray_heap_anon_committed();
     ray_heap_set_anon_watermark(saved);
+    for (int64_t h = 0; h < nhold; h++) ray_free_raw(hold[h]);
+    ray_free_raw(hold);
     TEST_ASSERT_NOT_NULL(wr); TEST_ASSERT_FALSE(RAY_IS_ERR(wr));
     TEST_ASSERT_FMT(wst.routes[AGG_ROUTE_V2_RADIX] == 1, "emptied pools: not radix");
-    TEST_ASSERT_FMT(wst.radix_slices == 0, "emptied pools: slices %u (committed %lld before)",
-                    wst.radix_slices, (long long)before);
+    TEST_ASSERT_FMT(wst.radix_slices == 0, "emptied pools: slices %u (committed %lld before, %lld after; own %lld)",
+                    wst.radix_slices, (long long)before, (long long)after, (long long)own);
     ray_release(wr);
     char cleanup[256];
     snprintf(cleanup, sizeof cleanup,
              "(set rs_0 0) (set rs_2 0) (.sys.exec \"rm -rf %s\")", dir);
     ray_release(ray_eval_str(cleanup));
     ray_release(ray_eval_str("(set rs_i 0) (set rs_a 0) (set rs_t 0) (set rs_n 0) (set rs_g 0) "
-                             "(set rs_mi 0) (set rs_m 0)"));
+                             "(set rs_mi 0) (set rs_m 0) (set rs_wi 0) (set rs_w 0)"));
     ray_agg_tablestack = true;
     agg_test_no_wide_dense(false);
     PASS();

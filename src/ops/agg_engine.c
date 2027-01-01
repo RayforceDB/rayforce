@@ -9576,12 +9576,12 @@ static bool agg_radix_may_wave(int64_t n_in, uint32_t n_parts, size_t rec, size_
  * rows of two keys and a count), however few groups they make; a sliced run
  * holds one slice's (agg_radix_group_slice_fn), and the groups.  The room
  * is what the heap's anonymous watermark leaves above the committed memory
- * once the empty pools are given back (ray_heap_make_room, for up to twice
- * a record and a group a row): a statement before leaves the workers' pools
- * empty and counted, and the workers allocating the groups inside the
- * dispatch cannot give them back, so the groups would spill against them.
- * The input is sliced when its records would take more than half that
- * room.  The first slice then takes, with the groups it may add (at most
+ * and, when its records would take more than half of it, once the empty
+ * pools are given back for the one pass (ray_heap_make_room): a statement
+ * before leaves the workers' pools empty and counted, and the workers
+ * allocating the groups inside the dispatch cannot give them back, so the
+ * groups would spill against them.  The input is sliced when its records
+ * still take more than half that room.  The first slice then takes, with the groups it may add (at most
  * one a row: their states, keys, first rows and hash slots,
  * agg_radix_slice_group_bytes), at most half of it.  A later slice reuses
  * the first one's payload and ids, so it is never longer; what it adds is
@@ -9620,11 +9620,13 @@ static int64_t agg_radix_slice_fit(int64_t room, double row, int64_t least, int6
 }
 static int64_t agg_radix_slice_rows(int64_t n_in, size_t rec, uint32_t n_parts, size_t block, uint32_t n_keys) {
     if (ray_heap_anon_watermark() <= 0 || n_in <= 0) return 0;
-    double row = (double)rec + sizeof(uint16_t) + agg_radix_slice_group_bytes(block, n_keys);
-    double need = 2 * (double)n_in * row;
-    (void)ray_heap_make_room(need < (double)INT64_MAX / 2 ? (int64_t)need : INT64_MAX / 2);
+    double one = 2 * (double)n_in * ((double)rec + sizeof(uint16_t));   /* the one pass's room */
     int64_t room = agg_radix_slice_room();
-    if ((double)n_in * ((double)rec + sizeof(uint16_t)) <= (double)(room > 0 ? room : 0) / 2) return 0;
+    if (one <= (double)room) return 0;
+    (void)ray_heap_make_room(one < (double)(INT64_MAX / 2) ? (int64_t)one : INT64_MAX / 2);
+    room = agg_radix_slice_room();
+    if (one <= (double)room) return 0;
+    double row = (double)rec + sizeof(uint16_t) + agg_radix_slice_group_bytes(block, n_keys);
     int64_t rows = agg_radix_slice_fit(room, row, agg_radix_slice_least(n_in, n_parts), n_in);
     return rows < n_in ? rows : 0;
 }
