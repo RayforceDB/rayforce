@@ -5810,6 +5810,44 @@ static int64_t rs_worker_spill_pools(void) {
     return n;
 }
 
+/* Each pool worker leaves RS_FILL_POOLS empty pools in its heap.  How a
+ * grouping's tasks fall to the threads is the scheduler's: the dispatching
+ * thread may take nearly all of them, and the workers' heaps then keep a
+ * pool or two of its groups.  Here a worker maps a pool for each block it
+ * holds at once (order 24, half a pool), then frees them; the dispatching
+ * thread waits in its task until every worker has run one (30 s at most),
+ * so it takes no other. */
+#include <sched.h>          /* sched_yield: the dispatching thread's wait */
+#include "core/profile.h"   /* ray_profile_now_ns: its bound */
+#define RS_FILL_POOLS 4
+typedef struct {
+    _Atomic(uint32_t) done;   /* workers that have filled */
+    uint32_t          need;
+    int64_t           until;
+} rs_fill_t;
+static void rs_fill_task(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)start; (void)end;
+    rs_fill_t* f = raw;
+    if (wid != 0) {
+        ray_t* b[RS_FILL_POOLS];
+        for (int i = 0; i < RS_FILL_POOLS; i++) b[i] = ray_alloc((16u << 20) - 4096);
+        for (int i = 0; i < RS_FILL_POOLS; i++) if (b[i]) ray_free(b[i]);
+        atomic_fetch_add_explicit(&f->done, 1, memory_order_release);
+    }
+    while (atomic_load_explicit(&f->done, memory_order_acquire) < f->need &&
+           ray_profile_now_ns() < f->until)
+        sched_yield();
+}
+static bool rs_fill_worker_pools(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) return false;
+    rs_fill_t f = { .need = pool->n_workers,
+                    .until = ray_profile_now_ns() + (int64_t)30 * 1000000000 };
+    atomic_init(&f.done, 0);
+    ray_pool_dispatch_n(pool, rs_fill_task, &f, pool->n_workers + 1);
+    return atomic_load(&f.done) >= pool->n_workers;
+}
+
 static test_result_t test_radix_slices(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
@@ -5920,9 +5958,10 @@ static test_result_t test_radix_slices(void) {
     ray_release(many);
     ray_heap_gc();
     ray_heap_direct_cache_drain();
+    TEST_ASSERT_TRUE(rs_fill_worker_pools());
     /* this thread's heap's free blocks held, so none of its pools is empty:
-     * what the plan gives back is the workers' (two of them, each with the
-     * pools of two million groups emptied) */
+     * what the plan gives back is the worker's, the pools of the groups it
+     * made and RS_FILL_POOLS more, however the grouping's tasks fell */
     int64_t own = ray_heap_anon_reusable();
     int64_t nhold = own / 2048 + 1;
     void** hold = ray_alloc_raw((size_t)nhold * sizeof(void*));
@@ -5954,6 +5993,7 @@ static test_result_t test_radix_slices(void) {
     ray_release(many);
     ray_heap_gc();
     ray_heap_direct_cache_drain();
+    TEST_ASSERT_TRUE(rs_fill_worker_pools());
     own = ray_heap_anon_reusable();
     nhold = own / 2048 + 1;
     hold = ray_alloc_raw((size_t)nhold * sizeof(void*));
