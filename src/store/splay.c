@@ -2207,11 +2207,23 @@ static void splay_resolve_orders(ray_t* tbl) {
     }
 }
 
+/* The column files of a table to warm (ray_col_warm): paths [0, n), a
+ * pool task per `per` of them. */
+typedef struct { const char* const* paths; int64_t n, per; } splay_warm_ctx_t;
+
+static void splay_warm_task(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid; (void)end;
+    const splay_warm_ctx_t* c = raw;
+    int64_t a = start * c->per, b = a + c->per < c->n ? a + c->per : c->n;
+    for (int64_t i = a; i < b; i++) ray_col_warm(c->paths[i]);
+}
+
 /* What the opens of columns [from, len) of `schema` (the .d of `dir`)
- * read, brought into the page cache before they run: a file's open waits
- * on a read or two of a cold device, and one after another the waits add
- * up (tens of milliseconds for a hundred columns); requested together
- * they overlap.  The names are checked by the opens, here only skipped. */
+ * read, brought into the page cache over the pool's threads before they
+ * run: a file's open waits on a read or two of a cold device, and one
+ * after another the waits add up (tens of milliseconds for a hundred
+ * columns); requested together they overlap.  Only with a pool free to
+ * take tasks; the names are checked by the opens, here only skipped. */
 static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
     int64_t n = schema->len - from;
     if (n < 2) return;
@@ -2236,13 +2248,14 @@ static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
         at += dl + nl + 2;
     }
     /* the headers requested first, then the pool started (the first ask
-     * starts its threads): its start overlaps their reads; then each
-     * header read, the side table it points to requested, here: the reads
-     * are in flight together, so the first waits and the rest have
-     * arrived */
+     * starts its threads): its start overlaps their reads */
     for (int64_t i = 0; i < k; i++) ray_col_warm_ask(paths[i]);
-    (void)ray_pool_get();
-    for (int64_t i = 0; i < k; i++) ray_col_warm(paths[i]);
+    ray_pool_t* pool = ray_pool_get();
+    if (k >= 2 && ray_pool_par_dispatch_ok(pool, k, 2)) {
+        int64_t tasks = k < (int64_t)RAY_POOL_INIT_TASKS ? k : (int64_t)RAY_POOL_INIT_TASKS;
+        splay_warm_ctx_t ctx = { (const char* const*)paths, k, (k + tasks - 1) / tasks };
+        ray_pool_dispatch_n(pool, splay_warm_task, &ctx, (uint32_t)tasks);
+    }
     ray_free_raw(paths);
 }
 
