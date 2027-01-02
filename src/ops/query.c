@@ -11758,12 +11758,13 @@ static int expr_reads_rows_whole(ray_t* e, ray_t* tbl, bool row, bool in_body, i
     return 0;
 }
 
-/* min/max overload on arity: only their unary calls reduce rows.  Keep
- * the name-only resolver for aggregate specifications and other signatures. */
+/* Only lower a call when the registered aggregate accepts that arity.
+ * In particular, binary min and max are elementwise comparisons. */
 static uint16_t resolve_agg_call_opcode(int64_t sym_id, int64_t nargs) {
     uint16_t op = resolve_agg_opcode(sym_id);
-    if ((op == OP_MIN || op == OP_MAX) && nargs != 1) return 0;
-    return op;
+    if (!op) return 0;
+    bool binary = agg_is_binary_agg(op) || op == OP_QUANTILE || op == OP_TOP_N || op == OP_BOT_N;
+    return nargs == (binary ? 2 : 1) ? op : 0;
 }
 
 /* Check if an expression is an aggregation call (head is an agg function) */
@@ -17614,7 +17615,8 @@ static bool simplify_agg_idiom(ray_t* val_expr, ray_t* tbl,
     /* The outer aggregate is the function its head holds, as the planner
      * reads every aggregate (#1814): an alias of count is count, and a
      * count rebound to another function is that function, not rewritten. */
-    uint16_t outer_op = resolve_agg_opcode(outer[0]->i64);
+    uint16_t outer_op = resolve_agg_call_opcode(outer[0]->i64, ray_len(val_expr) - 1);
+    if (!outer_op) return false;
 
     ray_t* inner = outer[1];
     if (!inner || inner->type != RAY_LIST || ray_len(inner) < 2) return false;
@@ -17668,6 +17670,7 @@ static bool simplify_agg_idiom(ray_t* val_expr, ray_t* tbl,
 
     /* (first|last (asc col)) -> (min|max col) — only when col is null-free */
     if (!wrap_is_asc) return false;
+    if (ray_len(inner) != 2) return false;
     bool is_first = outer_op == OP_FIRST;
     bool is_last  = outer_op == OP_LAST;
     if (!is_first && !is_last) return false;
