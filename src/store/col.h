@@ -252,6 +252,10 @@ bool      ray_col_file_cold(const char* path);
  * side table's read requested without waiting.  Best effort, no error:
  * for many files at once, ahead of their opens. */
 void      ray_col_warm(const char* path);
+/* The first read of ray_col_warm, the file's header page, requested
+ * without waiting (Linux; a no-op elsewhere): asked for every file first,
+ * the reads are in flight together when ray_col_warm gets to them. */
+void      ray_col_warm_ask(const char* path);
 
 /* Scattered reads of a mapped column.  A sampler or a gather that reads
  * scattered rows of a column mapped from a file and not cached waits on one

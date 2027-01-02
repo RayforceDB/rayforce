@@ -2226,8 +2226,7 @@ static void splay_warm_task(void* raw, uint32_t wid, int64_t start, int64_t end)
  * take tasks; the names are checked by the opens, here only skipped. */
 static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
     int64_t n = schema->len - from;
-    ray_pool_t* pool = ray_pool_get();   /* asked only now: the first ask starts its threads */
-    if (!ray_pool_par_dispatch_ok(pool, n, 2)) return;
+    if (n < 2) return;
     size_t dl = strlen(dir), bytes = (size_t)n * sizeof(char*);
     for (int64_t c = from; c < schema->len; c++) {
         size_t nl = 0;
@@ -2248,7 +2247,11 @@ static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
         paths[k++] = at;
         at += dl + nl + 2;
     }
-    if (k >= 2) {
+    /* the headers requested first, then the pool started (the first ask
+     * starts its threads): its start overlaps their reads */
+    for (int64_t i = 0; i < k; i++) ray_col_warm_ask(paths[i]);
+    ray_pool_t* pool = ray_pool_get();
+    if (k >= 2 && ray_pool_par_dispatch_ok(pool, k, 2)) {
         int64_t tasks = k < (int64_t)RAY_POOL_INIT_TASKS ? k : (int64_t)RAY_POOL_INIT_TASKS;
         splay_warm_ctx_t ctx = { (const char* const*)paths, k, (k + tasks - 1) / tasks };
         ray_pool_dispatch_n(pool, splay_warm_task, &ctx, (uint32_t)tasks);
