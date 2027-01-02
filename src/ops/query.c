@@ -44056,6 +44056,12 @@ static ray_t* count_select_expr(ray_t* expr, int* handled) {
  * not every column. */
 static _Thread_local ray_t* g_count_rows_dict;
 
+#ifdef DEBUG
+/* Test seam (lang/eval/count_select_narrow): the counted selects whose
+ * filter gathered one column (count_rows_col). */
+int64_t ray_count_rows_narrowed_for_test;
+#endif
+
 /* How much gathering one cell of the column `cm` costs, lowest first: a
  * fixed-width cell its width, text and cells of lists after those, a
  * partition key column last. */
@@ -94437,6 +94443,9 @@ by_dict_done:
     if (fo_count_col >= 0) {
         fo_vm->filt_keep = &fo_count_col; fo_vm->filt_keep_n = 1;
         fo_vm->filt_depth = fo_vm->eval_depth;
+#ifdef DEBUG
+        ray_count_rows_narrowed_for_test++;
+#endif
     } else if (fo_vm && where_expr && !by_expr && fo_vm->proj_active && fo_vm->proj_keep_n > 0) {
         int64_t* fo_buf = (int64_t*)scratch_alloc(&fo_hdr, (size_t)fo_vm->proj_keep_n * sizeof(int64_t));
         int fo_n = fo_buf ? filter_only_keep(dict, tbl, fo_buf, fo_vm->proj_keep_n) : 0;

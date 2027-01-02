@@ -134,4 +134,29 @@ o12 -- 3600
 (key W) -- [k a s u p v f]
 (count W) -- o12
 (count (select {from: C where: (and (like u "*google*") (< a (count (select {from: C where: (and (like s "google*") (== a 3))}))))})) -- o12
+;; selects whose rows are read inside a counted select's where: keep every column
+(count (select {from: C where: (and (like u "*google*") (< a (count (key (select {from: C where: (and (like s "google*") (!= p "")) })))))})) -- (sum (and (in (% i 5) [0 1 4]) (< (% i 10) 7)))
+(count (select {from: C where: (and (like u "*google*") (< a (count (key (select {from: C where: (like s "google*")})))))})) -- (sum (and (in (% i 5) [0 1 4]) (< (% i 10) 7)))
+(count (select {from: Q where: (and (like u "*google*") (< a (count (key (select {from: Q where: (and (like s "google*") (!= p "")) })))))})) -- (sum (and (in (% i 5) [0 1 4]) (< (% i 10) 8)))
+
+;; parted: a where: every row passes, one naming the partition key alone,
+;; one naming no column
+(count (select {from: P where: (and (>= k 0) (not (like u "*zzz*")))})) -- 6000
+(count (select {from: Q where: (and (>= k 0) (not (like u "*zzz*")))})) -- 6000
+(count (select {from: P where: (and (in date [2024.01.01 2024.01.03]) (!= date 2024.01.02))})) -- 3500
+(count (select {from: Q where: (and (in date [2024.01.01 2024.01.03]) (!= date 2024.01.02))})) -- 3500
+(set gk (til 6000))
+(count (select {from: P where: (and (>= gk 3000) (< gk 4500))})) -- 1500
+(count (select {from: Q where: (and (>= gk 3000) (< gk 4500))})) -- 1500
+
+;; a ragged parted table: the middle partition lacks w, the cheapest column
+;; the where: names (its rows read as nulls)
+(.db.splayed.set "/tmp/rfl_count_rows_gather/r/2024.01.01/t/" (table [k u w] (list (take i 2000) (take u 2000) (as 'I16 (% (take i 2000) 3)))))
+(.db.splayed.set "/tmp/rfl_count_rows_gather/r/2024.01.02/t/" (table [k u] (list (at i (+ 2000 (til 2000))) (at u (+ 2000 (til 2000))))))
+(.db.splayed.set "/tmp/rfl_count_rows_gather/r/2024.01.03/t/" (table [k u w] (list (at i (+ 4000 (til 2000))) (at u (+ 4000 (til 2000))) (as 'I16 (% (at i (+ 4000 (til 2000))) 3)))))
+(set R (.db.parted.get "/tmp/rfl_count_rows_gather/r/" 't))
+(count R) -- 6000
+(count (select {from: R where: (and (like u "*google*") (not (nil? w)))})) -- 2400
+(count (select {from: R where: (and (like u "*google*") (nil? w))})) -- 1200
+(count (select {from: R where: (and (like u "*google*") (in w [0 1]))})) -- (sum (and (or (< i 2000) (>= i 4000)) (and (in (% i 3) [0 1]) (in (% i 5) [0 1 4]))))
 (.sys.exec "rm -rf /tmp/rfl_count_rows_gather")

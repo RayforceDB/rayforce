@@ -5385,6 +5385,53 @@ static test_result_t test_eval_count_select_where(void) {
     PASS();
 }
 
+/* The count of a select of where: alone that the count shortcut leaves to
+ * the select gathers one column of the kept rows
+ * (ray_count_rows_narrowed_for_test): each counted shape narrows once, a
+ * select whose rows are read and the selects inside a counted one's where:
+ * keep every column. */
+static test_result_t test_eval_count_select_narrow(void) {
+    ray_t* setup = ray_eval_str(
+        "(do (set _CN (table [k a u p] (list (til 100) (% (til 100) 10) "
+        "(as 'STR (at [\"google x\" \"plain\"] (% (til 100) 2))) (at ['z 'x 'y] (% (til 100) 3))))) 0)");
+    TEST_ASSERT_NOT_NULL(setup);
+    TEST_ASSERT_FMT(!RAY_IS_ERR(setup), "setup: %s", ray_error_msg());
+    ray_release(setup);
+    static const struct { const char* q; int64_t rows; int64_t narrowed; } cases[] = {
+        { "(count (select {from: _CN where: (and (like u \"*google*\") (!= p 'z))}))", 33, 1 },
+        { "(count (select {from: _CN where: (and (like u \"*google*\") (in a [2 4]))}))", 20, 1 },
+        { "(count (select {from: _CN where: (and (like u \"*google*\") "
+          "(< a (count (key (select {from: _CN where: (and (like u \"*plain*\") (!= p 'z))})))))}))", 20, 1 },
+        { "((fn [t] (count (select {from: t where: (and (like u \"*google*\") (!= p 'z))}))) _CN)", 33, 1 },
+        { "(count (select {from: _CN where: (> a 2)}))", 70, 0 },
+        { "(count (at (select {from: _CN where: (and (like u \"*google*\") (!= p 'z))}) 'k))", 33, 0 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        int64_t n0 = ray_count_rows_narrowed_for_test;
+        ray_t* r = ray_eval_str(cases[i].q);
+        TEST_ASSERT_NOT_NULL(r);
+        TEST_ASSERT_FMT(!RAY_IS_ERR(r), "%s: %s", cases[i].q, ray_error_msg());
+        TEST_ASSERT_FMT(r->type == -RAY_I64 && r->i64 == cases[i].rows, "%s: %lld rows",
+                        cases[i].q, (long long)r->i64);
+        ray_release(r);
+        int64_t n = ray_count_rows_narrowed_for_test - n0;
+        TEST_ASSERT_FMT(n == cases[i].narrowed, "%s: narrowed %lld times", cases[i].q, (long long)n);
+    }
+    /* the rows of the same select, read: every column */
+    int64_t n0 = ray_count_rows_narrowed_for_test;
+    ray_t* r = ray_eval_str("(select {from: _CN where: (and (like u \"*google*\") (!= p 'z))})");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FMT(!RAY_IS_ERR(r), "select: %s", ray_error_msg());
+    TEST_ASSERT_EQ_I(r->type, RAY_TABLE);
+    TEST_ASSERT_EQ_I(ray_table_nrows(r), 33);
+    TEST_ASSERT_EQ_I(ray_table_ncols(r), 4);
+    ray_release(r);
+    TEST_ASSERT_EQ_I(ray_count_rows_narrowed_for_test - n0, 0);
+    ray_t* drop = ray_eval_str("(do (set _CN 0) 0)");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
 /* ---- Test: select all ---- */
 static test_result_t test_eval_select_all(void) {
     ray_t* result = ray_eval_str(
@@ -22002,6 +22049,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/key_table", test_eval_key_table, lang_setup, lang_teardown },
     { "lang/eval/count_table", test_eval_count_table, lang_setup, lang_teardown },
     { "lang/eval/count_select_where", test_eval_count_select_where, lang_setup, lang_teardown },
+    { "lang/eval/count_select_narrow", test_eval_count_select_narrow, lang_setup, lang_teardown },
     { "lang/eval/select_all", test_eval_select_all, lang_setup, lang_teardown },
     { "lang/eval/select_where", test_eval_select_where, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_sym", test_eval_select_where_in_sym, lang_setup, lang_teardown },
