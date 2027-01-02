@@ -1,0 +1,74 @@
+;; timestamp_bounds.rfl — the edges of the TIMESTAMP range, as a literal, as a
+;; string cast, and through repr / read-value.
+;;
+;; A timestamp is int64 nanoseconds from 2000-01-01, and INT64_MIN is the
+;; null, so the valid range is
+;;   1707.09.22D00:12:43.145224193 .. 2292.04.10D23:47:16.854775807
+;; The first and last day are only PARTLY inside it.  The day bound used to be
+;; tested alone, truncating toward zero: the whole first day was refused
+;; (even instants inside it), and on the last day `day_ns + time_ns`
+;; overflowed, so 2292.04.10D23:59:59 silently wrapped to a 1707 timestamp.
+;; Both parsers now check the instant exactly: every in-range value reads and
+;; every out-of-range one is refused, never wrapped, and the null is never
+;; produced from a date-time.
+
+;; ── the extremes parse as literals, and are the extreme int64 values ──
+(as 'I64 1707.09.22D00:12:43.145224193) -- -9223372036854775807
+(as 'I64 2292.04.10D23:47:16.854775807) -- 9223372036854775807
+(nil? 1707.09.22D00:12:43.145224193) -- false
+(nil? 2292.04.10D23:47:16.854775807) -- false
+(type 1707.09.22D00:12:43.145224193) -- 'timestamp
+
+;; ── the rest of the first and last day is inside the range ──
+(as 'I64 1707.09.22D00:12:44.000000000) -- -9223372036000000000
+(as 'I64 1707.09.22D23:59:59.999999999) -- -9223286400000000001
+(as 'I64 2292.04.10D00:00:00.000000000) -- 9223286400000000000
+(as 'I64 2292.04.10D23:47:16.854775806) -- 9223372036854775806
+(as 'I64 1707.09.23D00:00:00.000000000) -- -9223286400000000000
+
+;; ── as 'TIMESTAMP of a string reads the same instants ──
+(as 'TIMESTAMP "1707.09.22D00:12:43.145224193") -- 1707.09.22D00:12:43.145224193
+(as 'TIMESTAMP "2292.04.10D23:47:16.854775807") -- 2292.04.10D23:47:16.854775807
+(as 'TIMESTAMP "1707.09.22D00:12:44.000000000") -- 1707.09.22D00:12:44.000000000
+(as 'TIMESTAMP "1707-09-22T00:12:43.145224193Z") -- 1707.09.22D00:12:43.145224193
+(as 'TIMESTAMP "2292-04-10T23:47:16.854775807Z") -- 2292.04.10D23:47:16.854775807
+(as 'I64 (as 'TIMESTAMP "1707-09-22 00:12:43.145224193")) -- -9223372036854775807
+
+;; ── repr / read-value round-trips the extremes ──
+(read-value (repr 1707.09.22D00:12:43.145224193)) -- 1707.09.22D00:12:43.145224193
+(read-value (repr 2292.04.10D23:47:16.854775807)) -- 2292.04.10D23:47:16.854775807
+(read-value (repr 1707.09.22D00:12:44.000000000)) -- 1707.09.22D00:12:44.000000000
+(read-value (repr (as 'TIMESTAMP -9223372036854775807))) -- 1707.09.22D00:12:43.145224193
+(read-value (repr (as 'TIMESTAMP 9223372036854775807))) -- 2292.04.10D23:47:16.854775807
+
+;; ── one nanosecond past either end is refused, not wrapped ──
+;; (the null INT64_MIN, 1707.09.22D00:12:43.145224192, is never a literal)
+(parse "1707.09.22D00:12:43.145224192") !- parse
+(parse "1707.09.22D00:00:00.000000000") !- parse
+(parse "2292.04.10D23:47:16.854775808") !- parse
+(read-value "1707.09.22D00:12:43.145224192") !- parse
+(read-value "2292.04.10D23:47:16.854775808") !- parse
+(as 'TIMESTAMP "1707.09.22D00:00:00.000000000") !- domain
+(as 'TIMESTAMP "1707-09-22T00:12:43.145224191Z") !- domain
+;; the instant that IS the null casts to the null (cast_temporal_sentinel.rfl)
+(nil? (as 'TIMESTAMP "1707.09.22D00:12:43.145224192")) -- true
+(as 'TIMESTAMP "2292.04.10D23:47:16.854775808") !- domain
+(as 'TIMESTAMP "2292-04-10T23:47:16.854775808Z") !- domain
+
+;; ── the end of the last day used to wrap to 1707.09.22D00:25:25.290448384 ──
+(parse "2292.04.10D23:59:59.000000000") !- parse
+(read-value "2292.04.10D23:59:59.000000000") !- parse
+(as 'TIMESTAMP "2292.04.10D23:59:59.000000000") !- domain
+(as 'TIMESTAMP "2292-04-10T23:59:59Z") !- domain
+
+;; ── days far outside the range stay refused ──
+(parse "1700.01.01D00:00:00.000000000") !- parse
+(parse "2300.01.01D00:00:00.000000000") !- parse
+(parse "9999.12.31D23:59:59.999999999") !- parse
+(parse "0001.01.01D00:00:00.000000000") !- parse
+
+;; ── a time zone offset moves the instant across the edges ──
+(as 'TIMESTAMP "1707-09-22T01:12:43.145224193+01:00") -- 1707.09.22D00:12:43.145224193
+(as 'TIMESTAMP "2292-04-11T00:47:16.854775807+01:00") -- 2292.04.10D23:47:16.854775807
+(as 'TIMESTAMP "1707-09-22T00:12:43.145224193+01:00") !- domain
+(as 'TIMESTAMP "2292-04-10T23:47:16.854775807-01:00") !- domain

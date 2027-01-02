@@ -47,6 +47,7 @@
 #include "vec/atom.h"   /* ray_str_take_raw */
 #include "lang/nfo.h"
 #include "lang/parse.h"
+#include "lang/cal.h"     /* ray_ts_from_day_tod */
 #include "lang/readval.h"
 #include "core/pool.h"
 #include "core/types.h"
@@ -2704,21 +2705,19 @@ ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
               for (int mi = 1; mi < m; mi++) days += ts_md[mi] + (mi == 2 && leap ? 1 : 0);
               days += d - 1;
             }
+            /* The time zone offset converts local wall-clock to UTC.  Fold it
+             * into the time of day, and the day it carries into, BEFORE the
+             * range check: an instant just inside an end is still read when
+             * its local day lies past it (|tz_ns| < one day). */
             const int64_t ns_per_day = 86400000000000LL;
-            if (days > INT64_MAX / ns_per_day || days < INT64_MIN / ns_per_day)
-                return ray_error("domain", "as: timestamp out of int64 nanosecond range");
-            int64_t day_ns = days * ns_per_day;
             int64_t tod_ns = (int64_t)hh * 3600000000000LL +
-                             (int64_t)mm * 60000000000LL + (int64_t)ss * 1000000000LL + frac;
-            if (day_ns > INT64_MAX - tod_ns)
+                             (int64_t)mm * 60000000000LL + (int64_t)ss * 1000000000LL + frac
+                             - tz_ns;
+            if (tod_ns >= ns_per_day) { days++; tod_ns -= ns_per_day; }
+            else if (tod_ns < 0)      { days--; tod_ns += ns_per_day; }
+            int64_t ns;
+            if (!ray_ts_from_day_tod(days, tod_ns, &ns))
                 return ray_error("domain", "as: timestamp out of int64 nanosecond range");
-            int64_t ns = day_ns + tod_ns;
-            /* Timezone offset converts local wall-clock to UTC. */
-            if (tz_ns > 0 && ns < INT64_MIN + tz_ns)
-                return ray_error("domain", "as: timestamp out of int64 nanosecond range");
-            if (tz_ns < 0 && ns > INT64_MAX + tz_ns)
-                return ray_error("domain", "as: timestamp out of int64 nanosecond range");
-            ns -= tz_ns;
             return ray_timestamp(ns);
         }
         /* Vector cast */

@@ -24,6 +24,7 @@
 #ifndef RAY_CAL_H
 #define RAY_CAL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* ===== Calendar primitives shared by format.c and parse.c ===== */
@@ -73,6 +74,28 @@ static inline int32_t ymd_to_date(int year, int month, int day) {
     int64_t doy = (153 * mp + 2) / 5 + day - 1;
     int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return (int32_t)(era * 146097 + doe - 719468 - RAY_DATE_EPOCH_UNIX_DAYS);
+}
+
+/* days-since-epoch + time-of-day (0 <= tod_ns < one day) -> TIMESTAMP ns,
+ * exact.  Returns false when the instant is outside the type: the valid
+ * range is 1707.09.22D00:12:43.145224193 .. 2292.04.10D23:47:16.854775807,
+ * as INT64_MIN is the null: an instant that lands exactly on it is returned
+ * as INT64_MIN and left to the caller (a literal refuses it; a string cast
+ * answers the null).  The earliest day starts below INT64_MIN, so
+ * for a day before the epoch one day is folded into the time of day first
+ * (days + 1 and tod - 1 day), which keeps every product and sum in range
+ * until the final checked add.  Never wraps. */
+static inline bool ray_ts_from_day_tod(int64_t days, int64_t tod_ns, int64_t* out) {
+    const int64_t ns_per_day = INT64_C(86400000000000);
+    const int64_t dmax = INT64_MAX / ns_per_day;       /* 106751 */
+    int64_t d = days, r = tod_ns;
+    if (d < 0) { d++; r -= ns_per_day; }
+    if (d > dmax || d < -dmax) return false;
+    int64_t base = d * ns_per_day;
+    if ((r > 0 && base > INT64_MAX - r) || (r < 0 && base < INT64_MIN - r))
+        return false;
+    *out = base + r;
+    return true;
 }
 
 #endif /* RAY_CAL_H */

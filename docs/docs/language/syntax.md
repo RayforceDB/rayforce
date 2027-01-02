@@ -158,8 +158,10 @@ time literal: hours `00`-`23` and minutes and seconds `00`-`59`, anything else
 being a parse error; no leading `-`; and the fractional part is required, with
 one to nine digits read as a decimal fraction (`.5` is half a second; digits
 past the ninth are dropped). Because the value is a 64-bit nanosecond count
-from the epoch, timestamps only span roughly ±292 years around 2000 (about
-1708 to 2292); a year outside that range is a parse error.
+from the epoch, timestamps only span roughly ±292 years around 2000: from
+`1707.09.22D00:12:43.145224193` to `2292.04.10D23:47:16.854775807` (the minimum
+`int64` is the null). The first and last day are only partly inside it; an
+instant outside that range is a parse error, never a wrapped value.
 
 ### GUIDs
 

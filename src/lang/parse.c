@@ -166,8 +166,6 @@ static ray_t* parse_expr(ray_parser_t *p);
 
 #include "lang/cal.h"
 
-#define PARSE_NSECS_IN_DAY ((int64_t)24 * 60 * 60 * 1000000000LL)
-
 /* Try to parse a time literal starting from 'start'.
  * Returns the char past the end on success, NULL on failure.
  * Writes the millisecond value into *ms_out, including sign. */
@@ -354,14 +352,17 @@ static ray_t* scan_number(ray_parser_t *p, ray_scalar_lit_t *out) {
             /* Pad to 9 digits */
             for (int i = flen; i < 9; i++) nanos *= 10;
 
-            /* A nanosecond timestamp only spans roughly ±292 years around
-             * the epoch before the day count overflows int64; reject years
-             * outside that window instead of computing UB. */
-            if (days > INT64_MAX / PARSE_NSECS_IN_DAY || days < INT64_MIN / PARSE_NSECS_IN_DAY)
-                return ray_error("parse", "timestamp year out of representable range");
-            int64_t day_ns = (int64_t)days * PARSE_NSECS_IN_DAY;
+            /* A nanosecond timestamp spans 1707.09.22D00:12:43.145224193
+             * to 2292.04.10D23:47:16.854775807; the whole of the first and
+             * last day are NOT inside it.  The check is exact on the
+             * instant (day and time of day together), so an out-of-range
+             * literal is refused instead of wrapping, and so is the one
+             * instant that is the null (INT64_MIN). */
             int64_t time_ns = ((int64_t)hh * 3600 + mi * 60 + ss) * 1000000000LL + (int64_t)nanos;
-            LIT_INT(-RAY_TIMESTAMP, day_ns + time_ns);
+            int64_t ts_ns;
+            if (!ray_ts_from_day_tod((int64_t)days, time_ns, &ts_ns) || ts_ns == INT64_MIN)
+                return ray_error("parse", "timestamp year out of representable range");
+            LIT_INT(-RAY_TIMESTAMP, ts_ns);
         }
 
         LIT_INT(-RAY_DATE, days);
