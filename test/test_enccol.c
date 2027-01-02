@@ -378,6 +378,9 @@ static test_result_t test_col_warm_last_column(void) {
 static char g_ws_last[1100];   /* the last column's symfile */
 static int  g_ws_headers;      /* symfile headers read by the open */
 static bool g_ws_read;         /* the last symfile was read by the first of them */
+static char g_ws_side[1100];   /* the last column, of generation 2 */
+static uint64_t g_ws_side_off; /* its side table */
+static bool g_ws_side_read;    /* the side table was read by the first symfile's open */
 
 /* At the first symfile header the open reads: whether the last column's
  * symfile is in the page cache by then, waited for (a read asked ahead
@@ -393,21 +396,31 @@ static void ws_hook(int ev, const char* path) {
         nanosleep(&ts, NULL);
     }
     ray_vm_unmap_file(m, sz);
+    m = ray_vm_map_file(g_ws_side, &sz);
+    if (!m) return;
+    uint8_t* sp = m + (g_ws_side_off & ~(uint64_t)(pg - 1));
+    for (int i = 0; i < 5000 && !(g_ws_side_read = ray_vm_resident(sp, pg)); i++) {
+        struct timespec ts = { 0, 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    ray_vm_unmap_file(m, sz);
 }
 #endif
 
 /* A splayed open that warms its columns (the first one's header dropped)
  * asks for what their symfiles' opens read as well (ray_sym_domain_warm),
- * before it opens the first of them: by then the last column's symfile is
- * read, where the open alone would read it only when it gets to that
- * column.  Skipped where the pages cannot be dropped.  Twice: with the
+ * before it opens the first of them: by then the last symbol column's
+ * symfile is read, where the open alone would read it only when it gets to
+ * that column; so is the side table of the last column, of generation 2
+ * (ray_col_warm), far past its header.  Skipped where the pages cannot be
+ * dropped.  Twice: with the
  * pool, and as where the pool takes no tasks (the open inside a parallel
  * region, which the second pass stands for). */
 static test_result_t test_col_warm_symfiles(void) {
 #if defined(RAY_OS_LINUX)
     const char* db = ray_test_tmp(ENCCOL_TMP "/ws");
-    enum { NS = 3, N = 20000 };
-    ray_t* t = ray_table_new(NS + 1);
+    enum { NS = 3, N = 20000, NZ = 1 << 19 };
+    ray_t* t = ray_table_new(NS + 2);
     ray_t* v = ray_vec_new(RAY_I64, N); v->len = N;
     for (int64_t i = 0; i < N; i++) ((int64_t*)ray_data(v))[i] = i * 7;
     t = ray_table_add_col(t, ray_sym_intern("c0", 2), v);
@@ -423,6 +436,14 @@ static test_result_t test_col_warm_symfiles(void) {
         t = ray_table_add_col(t, ray_sym_intern(nm, 2), s);
         ray_release(s);
     }
+    /* z: 512K floats of 64 values, coded by a dictionary (its side table) */
+    ray_t* z = ray_vec_new(RAY_F64, NZ); z->len = NZ;
+    for (int64_t i = 0; i < NZ; i++) {
+        uint64_t x = (uint64_t)i * 0x9E3779B97F4A7C15ull;
+        x ^= x >> 31;
+        ((double*)ray_data(z))[i] = 1.0 / (double)(3 + (x & 63));
+    }
+    t = ray_table_add_col(t, ray_sym_intern("z", 1), z);
     TEST_ASSERT_FALSE(RAY_IS_ERR(t));
     char dirs[2][1024];                 /* a copy per pass: nothing of the first open is kept */
     for (int k = 0; k < 2; k++) {
@@ -431,9 +452,13 @@ static test_result_t test_col_warm_symfiles(void) {
         snprintf(sym, sizeof sym, "%s/.sym", dirs[k]);
         TEST_ASSERT_EQ_I(ray_splay_save_layout(t, dirs[k], sym, RAY_COMPRESS_OFF, RAY_SYMFILE_COLUMN,
                                                RAY_INDEX_ABSENT, false), RAY_OK);
+        char zp[1100];
+        snprintf(zp, sizeof zp, "%s/z", dirs[k]);
+        TEST_ASSERT_EQ_I(ray_col_save_gen(z, zp, 2), RAY_OK);
     }
     ray_release(t);
-    static const char* const files[] = { "c0", "s1", "s2", "s3", ".s1.sym", ".s2.sym", ".s3.sym" };
+    ray_release(z);
+    static const char* const files[] = { "c0", "s1", "s2", "s3", ".s1.sym", ".s2.sym", ".s3.sym", "z" };
     for (int serial = 0; serial < 2; serial++) {
         const char* d = dirs[serial];
         for (size_t k = 0; k < sizeof files / sizeof files[0]; k++) {
@@ -446,6 +471,16 @@ static test_result_t test_col_warm_symfiles(void) {
             close(fd);
         }
         snprintf(g_ws_last, sizeof g_ws_last, "%s/.s%d.sym", d, NS);
+        snprintf(g_ws_side, sizeof g_ws_side, "%s/z", d);
+        int zfd = open(g_ws_side, O_RDONLY);
+        TEST_ASSERT_TRUE(zfd >= 0);
+        uint8_t zh[RAY_ENC_DIR_OFF];
+        ray_enc_hdr_t eh;
+        TEST_ASSERT_EQ_I(pread(zfd, zh, sizeof zh, 0), (ssize_t)sizeof zh);
+        close(zfd);
+        memcpy(&eh, zh + RAY_ENC_HDR_OFF, sizeof eh);
+        g_ws_side_off = eh.side_off;
+        TEST_ASSERT(g_ws_side_off >= 64 * 4096, "z's side table lies within its header's reach");
         char c0[1100];
         snprintf(c0, sizeof c0, "%s/c0", d);
         size_t pg = (size_t)sysconf(_SC_PAGESIZE), ls = 0, cs = 0;
@@ -457,16 +492,17 @@ static test_result_t test_col_warm_symfiles(void) {
         ray_vm_unmap_file(cm, cs);
         if (cached) SKIP("the files' pages stay cached here");
         g_ws_headers = 0;
-        g_ws_read = false;
+        g_ws_read = g_ws_side_read = false;
         ray_sym_domain_test_hook(ws_hook);
         if (serial) atomic_store(&ray_parallel_flag, 1);
         ray_t* r = ray_read_splayed(d, NULL);
         if (serial) atomic_store(&ray_parallel_flag, 0);
         ray_sym_domain_test_hook(NULL);
-        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_ncols(r) == NS + 1);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_ncols(r) == NS + 2);
         ray_release(r);
         TEST_ASSERT_EQ_I(g_ws_headers, NS);
         TEST_ASSERT(g_ws_read, "the last column's symfile was not asked for before the first symfile's open");
+        TEST_ASSERT(g_ws_side_read, "the last column's side table was not asked for before the first symfile's open");
     }
     PASS();
 #else
