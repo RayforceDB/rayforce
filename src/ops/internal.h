@@ -83,6 +83,9 @@ bool ray_select_keys_alloc_fail_fired_for_test(void);
 extern int64_t ray_select_norows_raised_for_test;
 extern int64_t ray_select_norows_syms_for_test;   /* symbols those runs added */
 extern int64_t ray_select_norows_runs_for_test;   /* the runs over rows made */
+/* Test seam (query.c): the counted selects of where: alone whose filter
+ * gathered one column of the rows it kept. */
+extern int64_t ray_count_rows_narrowed_for_test;
 /* Test seam (query.c): how many names the planner may still make on this
  * thread; the next one fails at 0.  Below 0: no limit.  And the names
  * refused: past 100,000 the process stops, so a search that does not end

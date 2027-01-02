@@ -44050,6 +44050,54 @@ static ray_t* count_select_expr(ray_t* expr, int* handled) {
     return r;
 }
 
+/* The query dict (by identity) of the select count_select_over runs for its
+ * row count alone: its result is counted and nothing reads a column of it,
+ * so its filter gathers one column of the rows it keeps (count_rows_col),
+ * not every column. */
+static _Thread_local ray_t* g_count_rows_dict;
+
+#ifdef DEBUG
+/* Test seam (lang/eval/count_select_narrow): the counted selects whose
+ * filter gathered one column (count_rows_col). */
+int64_t ray_count_rows_narrowed_for_test;
+#endif
+
+/* How much gathering one cell of the column `cm` costs, lowest first: a
+ * fixed-width cell its width, text and cells of lists after those, a
+ * partition key column last. */
+static int count_rows_col_cost(const ray_col_meta_t* cm) {
+    if (cm->type == RAY_MAPCOMMON) return 1000;
+    int8_t t = RAY_IS_PARTED(cm->type) ? (int8_t)RAY_PARTED_BASETYPE(cm->type) : cm->type;
+    if (t <= 0 || t == RAY_STR || t == RAY_GUID) return 100;
+    return ray_sym_elem_size(t, cm->attrs);
+}
+
+/* The one column of `tbl` the count of a select of where: alone gathers:
+ * the cheapest (count_rows_col_cost) of those its where: names, whose
+ * pages the filter has read already, else the cheapest of the table; the
+ * first such in column order.  -1 when the table has no column: the
+ * filter then gathers as it would.  `where_expr` may be NULL. */
+static int64_t count_rows_col(ray_t* tbl, ray_t* where_expr) {
+    int64_t refs[64];
+    int nr = collect_col_refs_set(where_expr, tbl, refs, 64, 0);
+    int64_t best = -1;
+    int best_cost = 0;
+    ray_col_meta_t cm;
+    for (int i = 0; i < nr; i++) {
+        if (!ray_table_col_meta(tbl, refs[i], &cm)) continue;
+        int c = count_rows_col_cost(&cm);
+        if (best < 0 || c < best_cost) { best = refs[i]; best_cost = c; }
+    }
+    if (best >= 0) return best;
+    int64_t nc = ray_table_ncols(tbl);
+    for (int64_t i = 0; i < nc; i++) {
+        if (!ray_table_col_meta_idx(tbl, i, &cm)) continue;
+        int c = count_rows_col_cost(&cm);
+        if (best < 0 || c < best_cost) { best = ray_table_col_name(tbl, i); best_cost = c; }
+    }
+    return best;
+}
+
 /* The rows of the select whose query dict is `dict` with from: replaced by
  * the already evaluated table `src` (consumed; a table evaluates to itself),
  * counted off its result. */
@@ -44080,7 +44128,10 @@ static ray_t* count_select_over(ray_t* dict, ray_t* src) {
     if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
     ray_t* d = ray_dict_new(keys, vals);
     if (!d || RAY_IS_ERR(d)) return d ? d : ray_error("oom", NULL);
+    ray_t* prev_rows = g_count_rows_dict;
+    g_count_rows_dict = d;
     ray_t* res = ray_select(&d, 1);
+    g_count_rows_dict = prev_rows;
     ray_release(d);
     if (!res || RAY_IS_ERR(res)) return res ? res : ray_error("oom", NULL);
     if (ray_is_lazy(res)) {
@@ -94386,7 +94437,16 @@ by_dict_done:
     const int64_t* fo_sv_k = fo_vm ? fo_vm->filt_keep   : NULL;
     int            fo_sv_n = fo_vm ? fo_vm->filt_keep_n : 0;
     int32_t        fo_sv_d = fo_vm ? fo_vm->filt_depth  : 0;
-    if (fo_vm && where_expr && !by_expr && fo_vm->proj_active && fo_vm->proj_keep_n > 0) {
+    /* A select of where: alone whose rows are only counted
+     * (count_select_over) gathers one column of them. */
+    int64_t fo_count_col = fo_vm && dict == g_count_rows_dict ? count_rows_col(tbl, where_expr) : -1;
+    if (fo_count_col >= 0) {
+        fo_vm->filt_keep = &fo_count_col; fo_vm->filt_keep_n = 1;
+        fo_vm->filt_depth = fo_vm->eval_depth;
+#ifdef DEBUG
+        ray_count_rows_narrowed_for_test++;
+#endif
+    } else if (fo_vm && where_expr && !by_expr && fo_vm->proj_active && fo_vm->proj_keep_n > 0) {
         int64_t* fo_buf = (int64_t*)scratch_alloc(&fo_hdr, (size_t)fo_vm->proj_keep_n * sizeof(int64_t));
         int fo_n = fo_buf ? filter_only_keep(dict, tbl, fo_buf, fo_vm->proj_keep_n) : 0;
         if (fo_n > 0) {
