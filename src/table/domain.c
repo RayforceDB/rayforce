@@ -1280,14 +1280,14 @@ static bool dom_ix_save(const char* path, const uint8_t* map, size_t map_size,
  * are written into the slots, then the header — the cost of what was
  * appended; otherwise the index is written whole.  The file is mapped for
  * its identity, claimed when `stamp`.  Under the symfile's `.lk` flock.  Best effort. */
-static void dom_ix_refresh(const char* path, const uint64_t* ck, int64_t n,
+static bool dom_ix_refresh(const char* path, const uint64_t* ck, int64_t n,
                            const dom_lsrc_t* ls, int64_t count, uint64_t end,
                            int64_t ix_count, uint64_t ix_end, bool stamp) {
-    if (end < dom_ix_min() || count <= 0 || n != dom_ck_count(count)) return;
+    if (end < dom_ix_min() || count <= 0 || n != dom_ck_count(count)) return false;
     size_t size = 0;
     ray_file_id_t id;
     uint8_t* map = (uint8_t*)ray_vm_map_file_id(path, &size, &id);
-    if (!map) return;
+    if (!map) return false;
     char ip[PATH_MAX];
     FILE* f = ix_count > 0 && end <= size && dom_ix_name(ip, sizeof(ip), path, "")
             ? fopen(ip, "r+b") : NULL;
@@ -1310,8 +1310,9 @@ static void dom_ix_refresh(const char* path, const uint64_t* ck, int64_t n,
     }
     if (f && fclose(f) != 0) app = false;
     /* the index out of slots, or not this process's: written whole */
-    if (!app) (void)dom_ix_save(path, map, size, ck, n, ls, count, end, stamp ? &id : NULL);
+    bool ok = app || dom_ix_save(path, map, size, ck, n, ls, count, end, stamp ? &id : NULL);
     ray_vm_unmap_file(map, size);
+    return ok;
 }
 
 static void dom_ix_save_file(const char* path, const uint64_t* ck, int64_t n,
@@ -4050,8 +4051,8 @@ static void dom_flush_index(ray_sym_domain_t* dom, int64_t count, uint64_t end) 
     int64_t nb = dom->blk ? dom->blk->n : 0, n = nb + dom->wck.n;
     int64_t base = dom->base_count;
     const dom_ixb_t* bl = dom->blk ? dom->blk->ib : NULL;   /* stays mapped or retired, never freed */
-    uint64_t* all = want && n == dom_ck_count(count) && (base == 0 || bl)
-                  ? (uint64_t*)ray_sys_alloc((size_t)n * sizeof(uint64_t)) : NULL;
+    bool can = want && n == dom_ck_count(count) && (base == 0 || bl);
+    uint64_t* all = can ? (uint64_t*)ray_sys_alloc((size_t)n * sizeof(uint64_t)) : NULL;
     uint16_t* tl = all && count > base ? (uint16_t*)ray_sys_alloc((size_t)(count - base) * 2) : NULL;
     if (all && count > base && !tl) { ray_sys_free(all); all = NULL; }
     if (all) {
@@ -4067,14 +4068,19 @@ static void dom_flush_index(ray_sym_domain_t* dom, int64_t count, uint64_t end) 
     int64_t ixc = dom->ix_count;
     uint64_t ixe = dom->ix_end;
     dom_unlock();
-    if (!all) return;
+    if (!can) return;
     dom_lsrc_t ls = { bl, base, tl };
-    dom_ix_refresh(dom->path, all, n, &ls, count, end, ixc, ixe, true);
+    bool ok = all && dom_ix_refresh(dom->path, all, n, &ls, count, end, ixc, ixe, true);
     ray_sys_free(all);
     ray_sys_free(tl);
+    /* Not written (no memory for it, a full disk): the index file there,
+     * whatever it describes (another file of the name, or this one cut
+     * short by a write that failed half way), removed, so no open reads
+     * it; the next flush writes one whole. */
+    if (!ok) ray_sym_domain_index_remove(dom->path);
     dom_lock();
-    dom->ix_count = count;
-    dom->ix_end = end;
+    dom->ix_count = ok ? count : 0;
+    dom->ix_end = ok ? end : 0;
     dom_unlock();
 }
 
@@ -4554,6 +4560,7 @@ ray_err_t ray_sym_domain_compress(const char* path) {
     dom_ixh_t hx;
     void* ixm = NULL;
     size_t ixs = 0;
+    dom_ixb_t* ib_own = NULL;   /* the entries of the index mapped at ixm, once it goes */
     dom_blk_t* b = dom_ix_load(rpath, size, count, &ixm, &ixs, &hx);
     if (!b) {
         b = dom_blk_new(count, true);
@@ -4652,6 +4659,25 @@ ray_err_t ray_sym_domain_compress(const char* path) {
         for (int64_t c = 0; x.rel && c < wn; c++) ray_sys_free(x.rel[c]);
         ray_sys_free(x.out); ray_sys_free(x.cap); ray_sys_free(x.olen); ray_sys_free(x.rel);
         if (fclose(f) != 0 && err == RAY_OK) err = RAY_ERR_IO;
+        /* This converter's own maps of the old file and of its index go
+         * before the index is removed and the file replaced (Windows
+         * removes and replaces no mapped file, and no domain has them
+         * open); the old index's entries, which give the new index its
+         * lengths, kept first. */
+        if (err == RAY_OK && ixm) {
+            ib_own = (dom_ixb_t*)ray_sys_alloc((size_t)n * sizeof(dom_ixb_t));
+            if (!ib_own) err = RAY_ERR_OOM;
+            else {
+                memcpy(ib_own, b->ib, (size_t)n * sizeof(dom_ixb_t));
+                b->ib = ib_own;
+                ray_vm_unmap_file(ixm, ixs);
+                ixm = NULL;
+            }
+        }
+        if (err == RAY_OK) {
+            ray_vm_unmap_file((void*)map, size);
+            map = NULL;
+        }
         /* the index describes the old file until it is written anew */
         if (err == RAY_OK) ray_sym_domain_index_remove(rpath);
         if (err == RAY_OK) err = ray_file_rename(tp, rpath);
@@ -4672,6 +4698,7 @@ ray_err_t ray_sym_domain_compress(const char* path) {
     ray_sys_free(t);
     ray_sys_free(tix);
     ray_sys_free(b);
+    ray_sys_free(ib_own);
     if (ixm) ray_vm_unmap_file(ixm, ixs);
     ray_vm_unmap_file((void*)map, size);
     ray_sys_free(rpath);
