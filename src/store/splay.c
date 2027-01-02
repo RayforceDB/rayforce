@@ -2322,6 +2322,8 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
         ray_release(schema);
         return tbl;
     }
+    char rdir[1024];
+    bool rdir_done = false, rdir_ok = false;
 
     /* Load each column */
     for (int64_t c = 0; c < ncols; c++) {
@@ -2371,7 +2373,8 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
                 return ray_error("range", "splayed %s: symfile path for column '%.*s' is too long",
                                  ray_err_path_n(dir, pbuf, 72), (int)name_len, name);
             }
-            if (stat(spath, &sst) == 0 && !col_syms) {
+            int sr = stat(spath, &sst);
+            if (sr == 0 && !col_syms) {
                 char pbuf[RAY_ERR_PATH_MAX + 1];
                 ray_release(schema);
                 ray_release(tbl);
@@ -2379,8 +2382,14 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
                                  "(symfile 'column), which a partition does not take",
                                  ray_err_path_n(dir, pbuf, 72), (int)name_len, name);
             }
-            if (stat(spath, &sst) == 0) {
-                cdom = ray_sym_domain_open(spath);
+            if (sr == 0) {
+                /* the directory resolved once for the table's symfiles */
+                if (!rdir_done) {
+                    rdir_done = true;
+                    rdir_ok = ray_sym_domain_resolve_dir(dir, rdir, sizeof(rdir));
+                }
+                cdom = rdir_ok ? ray_sym_domain_open_in(rdir, spath + strlen(dir) + 1)
+                               : ray_sym_domain_open(spath);
                 if (!cdom) {
                     char pbuf[RAY_ERR_PATH_MAX + 1];
                     ray_release(schema);

@@ -98,6 +98,15 @@ ray_sym_domain_t* ray_sym_runtime_domain(void);
  * process holds unflushed appends) returns NULL — loud, never a silent
  * remap. */
 ray_sym_domain_t* ray_sym_domain_open(const char* path);
+/* ray_sym_domain_open of the file `name` in the directory `rdir`, which the
+ * caller resolved (ray_sym_domain_resolve_dir): the same domain, without
+ * resolving the path again for each file of the directory.  NULL also when
+ * the path does not fit PATH_MAX. */
+ray_sym_domain_t* ray_sym_domain_open_in(const char* rdir, const char* name);
+/* The absolute path of the existing directory `dir`, links resolved (as a
+ * symfile's path is resolved to key its domain), into `out` of `out_sz`
+ * bytes; false when it cannot be resolved or does not fit. */
+bool ray_sym_domain_resolve_dir(const char* dir, char* out, size_t out_sz);
 
 /* Like ray_sym_domain_open, but a missing file yields a fresh EMPTY
  * domain (vocabulary written on first flush).  The save path's

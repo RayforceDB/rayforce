@@ -2068,7 +2068,9 @@ static bool dom_file_id_changed(const ray_file_id_t* old, const ray_file_id_t* n
             old->mtime_ns != now->mtime_ns || old->ctime_ns != now->ctime_ns);
 }
 
-static ray_sym_domain_t* dom_open_impl(const char* path, bool create) {
+/* `resolved`: the caller resolved the path's directory (dom_realpath), so
+ * the path is its cache key as it is, unless the file is a link. */
+static ray_sym_domain_t* dom_open_impl(const char* path, bool create, bool resolved) {
     if (!path) return NULL;
 
     /* A script or IPC caller may drop a parted view without running GC.
@@ -2077,11 +2079,25 @@ static ray_sym_domain_t* dom_open_impl(const char* path, bool create) {
      * cached SYM columns takes that lock itself. Live views keep their refs. */
     ray_parted_cache_prune();
 
-    char* rpath = dom_resolve_path(path);
-    if (!rpath) return NULL;
-
+    char* rpath = NULL;
     struct stat st;
-    bool exists = (stat(rpath, &st) == 0);
+    bool exists = false;
+#if !defined(RAY_OS_WINDOWS)
+    if (resolved && lstat(path, &st) == 0 && !S_ISLNK(st.st_mode)) {
+        size_t n = strlen(path);
+        rpath = (char*)ray_sys_alloc(n + 1);
+        if (!rpath) return NULL;
+        memcpy(rpath, path, n + 1);
+        exists = true;
+    }
+#else
+    (void)resolved;
+#endif
+    if (!rpath) {
+        rpath = dom_resolve_path(path);
+        if (!rpath) return NULL;
+        exists = (stat(rpath, &st) == 0);
+    }
     if (!exists && !create) { ray_sys_free(rpath); return NULL; }
 
     dom_lock();
@@ -2224,11 +2240,27 @@ static ray_sym_domain_t* dom_open_impl(const char* path, bool create) {
 }
 
 ray_sym_domain_t* ray_sym_domain_open(const char* path) {
-    return dom_open_impl(path, false);
+    return dom_open_impl(path, false, false);
+}
+
+ray_sym_domain_t* ray_sym_domain_open_in(const char* rdir, const char* name) {
+    char path[PATH_MAX];
+    int n = rdir && name ? snprintf(path, sizeof(path), "%s/%s", rdir, name) : -1;
+    if (n < 0 || (size_t)n >= sizeof(path)) return NULL;
+    return dom_open_impl(path, false, true);
+}
+
+bool ray_sym_domain_resolve_dir(const char* dir, char* out, size_t out_sz) {
+    char r[PATH_MAX];
+    if (!dir || !out || !dom_realpath(dir, r)) return false;
+    size_t n = strlen(r);
+    if (n >= out_sz) return false;
+    memcpy(out, r, n + 1);
+    return true;
 }
 
 ray_sym_domain_t* ray_sym_domain_open_or_create(const char* path) {
-    return dom_open_impl(path, true);
+    return dom_open_impl(path, true, false);
 }
 
 ray_sym_domain_t* ray_sym_domain_create_import(const char* path, int64_t bytes) {
