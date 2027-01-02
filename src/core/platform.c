@@ -278,6 +278,18 @@ void ray_vm_advise_willneed(void* ptr, size_t size) {
         madvise((void*)a, end - a < chunk ? end - a : chunk, MADV_WILLNEED);
 }
 
+void ray_file_advise_willneed(int fd, int64_t off, int64_t len) {
+#if defined(RAY_OS_LINUX)
+    if (fd < 0 || off < 0 || len <= 0) return;
+    const int64_t chunk = (int64_t)vm_willneed_step();
+    for (int64_t end = off + len; off < end; off += chunk)
+        (void)posix_fadvise(fd, (off_t)off, (off_t)(end - off < chunk ? end - off : chunk),
+                            POSIX_FADV_WILLNEED);
+#else
+    (void)fd; (void)off; (void)len;
+#endif
+}
+
 #if defined(__linux__)
 /* Writeback requests, served by one thread off the callers' path.  On a
  * device whose writes the block layer throttles (blk-wbt), sync_file_range
@@ -1681,6 +1693,8 @@ void ray_vm_advise_willneed(void* ptr, size_t size) {
     PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
 }
 
+void ray_file_advise_willneed(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
+
 void ray_file_writeback_start(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
 int  ray_file_writebehind_begin(const char* path) { (void)path; return -1; }
 void ray_file_writebehind_end(int fd) { (void)fd; }
@@ -1982,6 +1996,7 @@ size_t ray_vm_page_size(void) {
 void ray_vm_advise_willneed(void* ptr, size_t size) {
     if (ptr && size) atomic_fetch_add_explicit(&vm_willneed_bytes, size, memory_order_relaxed);
 }
+void ray_file_advise_willneed(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
 void ray_file_writeback_start(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
 int  ray_file_writebehind_begin(const char* path) { (void)path; return -1; }
 void ray_file_writebehind_end(int fd) { (void)fd; }

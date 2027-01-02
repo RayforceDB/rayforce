@@ -348,6 +348,11 @@ void ray_sym_domain_index_save(const char* path, const uint64_t* ckpt, int64_t n
                                const uint16_t* lens, int64_t count, uint64_t end);
 void ray_sym_domain_index_remove(const char* path);
 
+/* Request what an open of the symfile at `path` reads into the page cache,
+ * without waiting (Linux; a no-op elsewhere): a table's opener asks for
+ * all of its symfiles before it opens them one by one. */
+void ray_sym_domain_warm(const char* path);
+
 /* Position of `str` in the domain, or -1 if absent.
  * FILE: builds the reverse index on first call (O(|vocabulary|)). */
 int64_t ray_sym_domain_find(ray_sym_domain_t* dom, const char* str, size_t len);

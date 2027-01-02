@@ -1349,6 +1349,36 @@ void ray_sym_domain_index_remove(const char* path) {
     if (path && dom_ix_name(ip, sizeof(ip), path, "h")) (void)remove(ip);   /* a hash sidecar an earlier binary wrote */
 }
 
+/* What the open of the symfile at `path` reads (dom_open_impl), requested
+ * into the page cache without waiting: the first page (the header, a
+ * compressed file's symbol table, the records an extend compares,
+ * DOM_IX_HEAD) and the header of its index file; a file too small for an
+ * index (dom_ix_min) is walked whole by the open, so all of it.  A larger
+ * file without an index is walked too, at its own pace: only its first
+ * page is asked for.  Called for a table's symfiles before its opens, it
+ * keeps their reads in flight together where the opens, one after another,
+ * would wait on each in turn.  Best effort: what is wrong with a file is
+ * the open's to report. */
+void ray_sym_domain_warm(const char* path) {
+#if defined(RAY_OS_LINUX)
+    int fd = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd < 0) return;
+    struct stat st;
+    int64_t size = fstat(fd, &st) == 0 ? (int64_t)st.st_size : 0;
+    bool small = size < (int64_t)dom_ix_min();
+    ray_file_advise_willneed(fd, 0, small ? size : 12 + DOM_IX_HEAD);
+    close(fd);
+    char ip[PATH_MAX];
+    if (small || !dom_ix_name(ip, sizeof(ip), path, "")) return;
+    fd = open(ip, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ray_file_advise_willneed(fd, 0, DOM_IX_HDR);
+    close(fd);
+#else
+    (void)path;
+#endif
+}
+
 static _Atomic(void (*)(int, const char*)) g_dom_test_hook;
 
 void ray_sym_domain_test_hook(void (*fn)(int event, const char* path)) {

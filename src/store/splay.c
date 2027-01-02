@@ -2264,11 +2264,29 @@ static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
  * hold data, cached while the other headers leave.  That one cached too,
  * none is warmed. */
 enum { SPLAY_WARM_ASK = 3 };
-typedef struct { const char* dir; ray_t* schema; int64_t col; bool done; } splay_warm_t;
+typedef struct { const char* dir; ray_t* schema; int64_t col; bool done, syms; } splay_warm_t;
 
+/* The symfiles the columns [from, len) of `schema` (the .d of `dir`) have
+ * (the per-column layout), what their opens read requested at once
+ * (ray_sym_domain_warm): the opens, one after another, would each wait on
+ * the device in turn.  A column without one costs a failed open. */
+static void splay_warm_syms(const char* dir, ray_t* schema, int64_t from) {
+    char spath[1100];
+    for (int64_t c = from; c < schema->len; c++) {
+        size_t nl = 0;
+        const char* name = ray_str_vec_get(schema, c, &nl);
+        if (name && splay_col_name_safe(name, nl) &&
+            ray_splay_col_sym_path(spath, sizeof(spath), dir, name, nl))
+            ray_sym_domain_warm(spath);
+    }
+}
+
+/* The symfiles' reads are queued first: they overlap the column warm-up,
+ * and the start of the pool it may need. */
 static void splay_warm_rest(void* raw) {
     splay_warm_t* w = raw;
     w->done = true;
+    if (w->syms) splay_warm_syms(w->dir, w->schema, w->col);
     splay_warm_cols(w->dir, w->schema, w->col);
 }
 
@@ -2304,9 +2322,9 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
      * (-c 1), or this open inside a parallel region; a pool not started
      * yet is started by the warm-up that needs it */
     ray_pool_t* live = ray_pool_live();
-    splay_warm_t warm = { dir, schema, 0, live && !ray_pool_par_dispatch_ok(live, 2, 2) };
+    splay_warm_t warm = { dir, schema, 0, live && !ray_pool_par_dispatch_ok(live, 2, 2), col_syms };
 #else
-    splay_warm_t warm = { dir, schema, 0, true };
+    splay_warm_t warm = { dir, schema, 0, true, false };
 #endif
 
     ray_t* tbl = ray_table_new(ncols);

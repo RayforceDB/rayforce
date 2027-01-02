@@ -55,6 +55,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>       /* nanosleep: a read asked ahead, waited for */
 
 #define ENCCOL_TMP "/tmp/rayforce_enccol"
 
@@ -362,6 +363,97 @@ static test_result_t test_col_warm_last_column(void) {
     ray_release(r);
     TEST_ASSERT(head, "the last column's header was not read");
     TEST_ASSERT(!past, "the last column's open read it cold: it was not warmed");
+    PASS();
+#else
+    SKIP("Linux only");
+#endif
+}
+
+#if defined(RAY_OS_LINUX)
+static char g_ws_last[1100];   /* the last column's symfile */
+static int  g_ws_headers;      /* symfile headers read by the open */
+static bool g_ws_read;         /* the last symfile was read by the first of them */
+
+/* At the first symfile header the open reads: whether the last column's
+ * symfile is in the page cache by then, waited for (a read asked ahead
+ * lands after the request). */
+static void ws_hook(int ev, const char* path) {
+    (void)path;
+    if (ev != RAY_SYM_DOMAIN_EV_HEADER || g_ws_headers++) return;
+    size_t sz = 0, pg = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* m = ray_vm_map_file(g_ws_last, &sz);
+    if (!m) return;
+    for (int i = 0; i < 5000 && !(g_ws_read = ray_vm_resident(m, pg)); i++) {
+        struct timespec ts = { 0, 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    ray_vm_unmap_file(m, sz);
+}
+#endif
+
+/* A splayed open that warms its columns (the first one's header dropped)
+ * asks for what their symfiles' opens read as well (ray_sym_domain_warm),
+ * before it opens the first of them: by then the last column's symfile is
+ * read, where the open alone would read it only when it gets to that
+ * column.  Skipped where the pages cannot be dropped, or where there is no
+ * pool to warm over. */
+static test_result_t test_col_warm_symfiles(void) {
+#if defined(RAY_OS_LINUX)
+    if (!ray_pool_par_dispatch_ok(ray_pool_get(), 2, 2)) SKIP("no pool to warm over");
+    const char* d = ray_test_tmp(ENCCOL_TMP "/ws");
+    enum { NS = 3, N = 20000 };
+    ray_t* t = ray_table_new(NS + 1);
+    ray_t* v = ray_vec_new(RAY_I64, N); v->len = N;
+    for (int64_t i = 0; i < N; i++) ((int64_t*)ray_data(v))[i] = i * 7;
+    t = ray_table_add_col(t, ray_sym_intern("c0", 2), v);
+    ray_release(v);
+    for (int k = 1; k <= NS; k++) {
+        ray_t* s = ray_sym_vec_new(RAY_SYM_W64, N); s->len = N;
+        for (int64_t i = 0; i < N; i++) {
+            char b[32];
+            int l = snprintf(b, sizeof b, "ws%d_%lld", k, (long long)(i % 3000));
+            ((int64_t*)ray_data(s))[i] = ray_sym_intern(b, (size_t)l);
+        }
+        char nm[3] = { 's', (char)('0' + k), 0 };
+        t = ray_table_add_col(t, ray_sym_intern(nm, 2), s);
+        ray_release(s);
+    }
+    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    char sym[1100];
+    snprintf(sym, sizeof sym, "%s/.sym", d);
+    TEST_ASSERT_EQ_I(ray_splay_save_layout(t, d, sym, RAY_COMPRESS_OFF, RAY_SYMFILE_COLUMN,
+                                           RAY_INDEX_ABSENT, false), RAY_OK);
+    ray_release(t);
+    static const char* const files[] = { "c0", "s1", "s2", "s3", ".s1.sym", ".s2.sym", ".s3.sym" };
+    for (size_t k = 0; k < sizeof files / sizeof files[0]; k++) {
+        char p[1100];
+        snprintf(p, sizeof p, "%s/%s", d, files[k]);
+        int fd = open(p, O_RDONLY);
+        TEST_ASSERT_TRUE(fd >= 0);
+        TEST_ASSERT_EQ_I(fsync(fd), 0);
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        close(fd);
+    }
+    snprintf(g_ws_last, sizeof g_ws_last, "%s/.s%d.sym", d, NS);
+    char c0[1100];
+    snprintf(c0, sizeof c0, "%s/c0", d);
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE), ls = 0, cs = 0;
+    uint8_t* lm = ray_vm_map_file(g_ws_last, &ls);
+    uint8_t* cm = ray_vm_map_file(c0, &cs);
+    TEST_ASSERT_TRUE(lm && cm);
+    bool cached = ray_vm_resident(lm, pg) || ray_vm_resident(cm, pg);
+    ray_vm_unmap_file(lm, ls);
+    ray_vm_unmap_file(cm, cs);
+    if (cached) SKIP("the files' pages stay cached here");
+    g_ws_headers = 0;
+    g_ws_read = false;
+    ray_sym_domain_test_hook(ws_hook);
+    ray_t* r = ray_read_splayed(d, NULL);
+    ray_sym_domain_test_hook(NULL);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_ncols(r) == NS + 1);
+    ray_release(r);
+    TEST_ASSERT_EQ_I(g_ws_headers, NS);
+    TEST_ASSERT(g_ws_read, "the last column's symfile was not asked for before the first symfile's open");
     PASS();
 #else
     SKIP("Linux only");
@@ -3394,6 +3486,7 @@ const test_entry_t enccol_entries[] = {
     { "enccol/col_warm_any_file",     test_col_warm_any_file,     enccol_setup, enccol_teardown },
     { "enccol/col_warm_reads_header", test_col_warm_reads_header, enccol_setup, enccol_teardown },
     { "enccol/col_warm_last_column",  test_col_warm_last_column,  enccol_setup, enccol_teardown },
+    { "enccol/col_warm_symfiles",     test_col_warm_symfiles,     enccol_setup, enccol_teardown },
     { "enccol/truncated_fails_whole", test_truncated_fails_whole, enccol_setup, enccol_teardown },
     { "enccol/extents_corrupt",       test_extents_corrupt,       enccol_setup, enccol_teardown },
     { "enccol/table_core",            test_table_core_enccol,     enccol_setup, enccol_teardown },
