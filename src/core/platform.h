@@ -190,8 +190,9 @@ void ray_file_advise_willneed(int fd, int64_t off, int64_t len);
  * constant data, as mapped at exec) into the page cache, without waiting:
  * read in one pass where startup and each query's first run would
  * otherwise fault the code in page by page.  Page cache only, no resident
- * memory of the process.  Linux; a no-op elsewhere, and for a program on
- * squashfs, whose read-ahead does not return before it has read. */
+ * memory of the process.  Once per process: later calls do nothing.
+ * Linux; a no-op elsewhere, and for a program on squashfs (a snap), whose
+ * read-ahead does not return before it has read. */
 void ray_vm_advise_program(void);
 /* Start writing back bytes [off, off+len) of open file `fd` without waiting
  * (Linux sync_file_range WRITE, issued by a background thread on a

@@ -27,6 +27,7 @@
 
 #include "store/enccol.h"    /* ray_enccol_cache_trim after a request */
 #include "core/ipc.h"
+#include "core/platform.h"    /* ray_vm_advise_program */
 #include "core/ipc_limits.h"
 #include "core/mcast.h"
 #include "core/timer.h"
@@ -3681,6 +3682,9 @@ int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port)
     }
     ray_selector_t* ls = ray_poll_get(poll, id);
     if (ls) ls->listener = true;   /* the mark ray_poll_listener_port reads */
+    /* A server from here on (also one that started listening at runtime):
+     * its code read ahead, as main does for -p (once per process). */
+    ray_vm_advise_program();
 #ifdef RAY_IPC_XPORT
     /* And the private Unix socket the same-host transport hands its
      * rings over.  Best effort: without it, no shared-memory offers. */

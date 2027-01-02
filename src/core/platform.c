@@ -300,9 +300,12 @@ static int vm_program_advise(struct dl_phdr_info* info, size_t size, void* ctx) 
 
 void ray_vm_advise_program(void) {
 #if defined(RAY_OS_LINUX)
-    /* Not from squashfs (a snap, an AppImage): its read-ahead decompresses
-     * on the calling thread, so the request would read the whole program
-     * before it returns. */
+    static atomic_flag asked = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&asked)) return;
+    /* Not from squashfs (a snap): its read-ahead decompresses on the
+     * calling thread, so the request would read the whole program before
+     * it returns.  (An AppImage mounts through squashfuse, a FUSE
+     * filesystem, whose read-ahead does not wait.) */
     enum { SQUASHFS_MAGIC_ = 0x73717368 };
     struct statfs fs;
     if (statfs("/proc/self/exe", &fs) == 0 && (unsigned long)fs.f_type == SQUASHFS_MAGIC_)
