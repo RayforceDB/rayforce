@@ -28,7 +28,7 @@
 #include "core/profile.h"
 #include "core/qlog.h"
 #include "core/crash.h"
-#include "core/platform.h"   /* ray_vm_advise_program: the code read ahead before serving */
+#include "core/platform.h"   /* ray_vm_advise_program: the code read ahead at start */
 #include "core/termesc.h"   /* argv, paths and hosts printed escaped (#1935) */
 #include "app/repl.h"
 #include "core/runtime.h"
@@ -121,6 +121,11 @@ static const char* flag_value(int argc, char** argv, int* i, const char* name) {
 }
 
 int main(int argc, char** argv) {
+    /* The program's code asked into the page cache in one pass before
+     * anything runs: startup and the first queries then find it there
+     * instead of faulting it in page by page, one device read at a time.
+     * The requests do not wait for the reads. */
+    ray_vm_advise_program();
     /* Install the fatal-signal handler first: a crash during startup
      * should still produce a symbolized backtrace.  Handles the fault
      * signals only; term.c owns the graceful-shutdown set. */
@@ -543,13 +548,6 @@ int main(int argc, char** argv) {
             goto done;
         }
     }
-
-    /* A server about to take queries: the code they run asked into the
-     * page cache in one pass, now that the startup script is done (before
-     * it, the reads would compete with the script's own), so a query's
-     * first run does not fault it in page by page.  The requests do not
-     * wait for the reads. */
-    if (serve) ray_vm_advise_program();
 
     /* REPL or pure server mode.
      *

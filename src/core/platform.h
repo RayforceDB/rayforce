@@ -188,10 +188,9 @@ uint64_t ray_vm_willneed_bytes(void);
 void ray_file_advise_willneed(int fd, int64_t off, int64_t len);
 /* Ask the kernel to start reading the program's own file (its code and
  * constant data, as mapped at exec) into the page cache, without waiting:
- * a server about to take queries has them read in one pass where each
- * query's first run would otherwise fault its code in page by page.  Page
- * cache only, no resident memory of the process.  Linux; a no-op
- * elsewhere. */
+ * read in one pass where startup and each query's first run would
+ * otherwise fault the code in page by page.  Page cache only, no resident
+ * memory of the process.  Linux; a no-op elsewhere. */
 void ray_vm_advise_program(void);
 /* Start writing back bytes [off, off+len) of open file `fd` without waiting
  * (Linux sync_file_range WRITE, issued by a background thread on a
