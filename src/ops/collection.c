@@ -8991,15 +8991,10 @@ static inline int64_t ts_task_lo(int64_t n, int64_t task, int64_t ntasks) {
 
 typedef struct {
     int64_t count;
-    double mean;
+    union { int64_t i; double f; } origin;   /* the first non-null value */
+    double mean;                             /* offset from that value */
     double m2;
 } ts_mvar_state_t;
-
-typedef struct {
-    double value;
-    bool nonnull;
-    ts_mvar_state_t aggregate;
-} ts_mvar_item_t;
 
 typedef struct {
     ray_t* src;
@@ -9016,11 +9011,23 @@ typedef struct {
 /* Merge two adjacent Welford summaries without forming x*x.  The factor is
  * applied before the second multiplication so finite variances near DBL_MAX
  * do not overflow merely because the two group means have opposite signs. */
-static ts_mvar_state_t ts_mvar_merge(ts_mvar_state_t a, ts_mvar_state_t b) {
+static inline __attribute__((always_inline))
+ts_mvar_state_t ts_mvar_merge(bool is_float, ts_mvar_state_t a, ts_mvar_state_t b) {
     if (a.count == 0) return b;
     if (b.count == 0) return a;
     double total = (double)a.count + (double)b.count;
-    double delta = b.mean - a.mean;
+    /* Subtract the origins before adding either small mean offset.  For
+     * integer inputs take the difference before converting to double.  The
+     * volatile keeps release builds from adding an offset to an origin. */
+    volatile double distance;
+    if (is_float) {
+        distance = b.origin.f - a.origin.f;
+    } else {
+        int64_t x = a.origin.i, y = b.origin.i;
+        distance = y >= x ? (double)((uint64_t)y - (uint64_t)x)
+                          : -(double)((uint64_t)x - (uint64_t)y);
+    }
+    double delta = distance + (b.mean - a.mean);
     double weight = (double)b.count / total;
     /* Release builds permit reassociation.  Keep the range-saving order
      * explicit across separate volatile evaluations: forming delta*delta
@@ -9030,22 +9037,27 @@ static ts_mvar_state_t ts_mvar_merge(ts_mvar_state_t a, ts_mvar_state_t b) {
     double correction = pair_term * (double)b.count;
     return (ts_mvar_state_t){
         .count = a.count + b.count,
+        .origin = a.origin,
         .mean = a.mean + delta * weight,
         .m2 = a.m2 + b.m2 + correction
     };
 }
 
-static ts_mvar_state_t ts_mvar_singleton(double value, bool nonnull) {
-    return (ts_mvar_state_t){
-        .count = nonnull ? 1 : 0,
-        .mean = nonnull ? value : 0.0,
-        .m2 = 0.0
-    };
+/* The summary of one row: its value alone, or count 0 for a null. */
+static inline __attribute__((always_inline))
+ts_mvar_state_t ts_mvar_row(const ts_mvar_ctx_t* c, bool is_float, int64_t row) {
+    ts_mvar_state_t one = {0};
+    if (c->has_nulls && ray_vec_is_null(c->src, row)) return one;
+    one.count = 1;
+    if (is_float) one.origin.f = ts_read_as_f64(c->src, row);
+    else          one.origin.i = ts_read_as_i64(c->src, row);
+    return one;
 }
 
-static void ts_mvar_task_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
-    (void)worker_id;
-    ts_mvar_ctx_t* c = (ts_mvar_ctx_t*)vctx;
+/* is_float is a constant at each call, so the row loop is built once for
+ * floating-point and once for integer input. */
+static inline __attribute__((always_inline))
+void ts_mvar_tasks(ts_mvar_ctx_t* c, bool is_float, int64_t start, int64_t end) {
     if (atomic_load_explicit(&c->oom, memory_order_relaxed)) return;
 
     int64_t n = c->src->len;
@@ -9057,18 +9069,20 @@ static void ts_mvar_task_fn(void* vctx, uint32_t worker_id, int64_t start, int64
         int64_t scan_lo = (lo >= c->window - 1) ? (lo - c->window + 1) : 0;
         int64_t cap = c->window < hi - scan_lo ? c->window : hi - scan_lo;
         if (cap < 1) cap = 1;
-        if (ts_size_overflows(cap, sizeof(ts_mvar_item_t))) {
+        if (ts_size_overflows(cap, sizeof(ts_mvar_state_t))) {
             atomic_store_explicit(&c->oom, 1, memory_order_relaxed);
             return;
         }
 
         /* The two stacks contain at most cap items together. Incoming grows
-         * from the left, outgoing from the right; transfer copies a popped
-         * item before replacing its slot. No extra cell is needed: expiration
-         * precedes the next push when the window is full. */
+         * from the left, outgoing from the right; transfer pops an item
+         * before filling its slot. Each item is the summary of its stack so
+         * far; a row's own value is read again on transfer. No extra cell
+         * is needed: expiration precedes the next push when the window is
+         * full. */
         ray_t* queue_hdr = NULL;
-        ts_mvar_item_t* items = (ts_mvar_item_t*)scratch_alloc(
-            &queue_hdr, (size_t)cap * sizeof(ts_mvar_item_t));
+        ts_mvar_state_t* items = (ts_mvar_state_t*)scratch_alloc(
+            &queue_hdr, (size_t)cap * sizeof(ts_mvar_state_t));
         if (!items) {
             if (queue_hdr) scratch_free(queue_hdr);
             atomic_store_explicit(&c->oom, 1, memory_order_relaxed);
@@ -9090,33 +9104,28 @@ static void ts_mvar_task_fn(void* vctx, uint32_t worker_id, int64_t start, int64
                             scratch_free(queue_hdr);
                             return;
                         }
-                        ts_mvar_item_t item = items[--in_len];
-                        ts_mvar_state_t one = ts_mvar_singleton(item.value, item.nonnull);
-                        item.aggregate = out_len == 0 ? one :
-                            ts_mvar_merge(one, items[cap - out_len].aggregate);
-                        items[cap - ++out_len] = item;
+                        /* Incoming holds the rows just before r. */
+                        ts_mvar_state_t one = ts_mvar_row(c, is_float, r - 1 - out_len);
+                        in_len--;
+                        ts_mvar_state_t sum = out_len == 0 ? one :
+                            ts_mvar_merge(is_float, one, items[cap - out_len]);
+                        items[cap - ++out_len] = sum;
                     }
                 }
                 out_len--;
                 queue_len--;
             }
 
-            bool nonnull = !(c->has_nulls && ray_vec_is_null(c->src, r));
-            double value = nonnull ? ts_read_as_f64(c->src, r) : 0.0;
-            ts_mvar_state_t one = ts_mvar_singleton(value, nonnull);
-            items[in_len] = (ts_mvar_item_t){
-                .value = value,
-                .nonnull = nonnull,
-                .aggregate = in_len == 0 ? one :
-                    ts_mvar_merge(items[in_len - 1].aggregate, one)
-            };
+            ts_mvar_state_t one = ts_mvar_row(c, is_float, r);
+            items[in_len] = in_len == 0 ? one :
+                ts_mvar_merge(is_float, items[in_len - 1], one);
             in_len++;
             queue_len++;
 
             if (r >= lo) {
                 ts_mvar_state_t state = {0};
-                if (out_len > 0) state = items[cap - out_len].aggregate;
-                if (in_len > 0) state = ts_mvar_merge(state, items[in_len - 1].aggregate);
+                if (out_len > 0) state = items[cap - out_len];
+                if (in_len > 0) state = ts_mvar_merge(is_float, state, items[in_len - 1]);
                 if (state.count == 0) {
                     emitted_null |= par_set_null(c->dst, r);
                 } else if (state.count == 1) {
@@ -9135,6 +9144,15 @@ static void ts_mvar_task_fn(void* vctx, uint32_t worker_id, int64_t start, int64
         scratch_free(queue_hdr);
     }
     if (emitted_null) atomic_store_explicit(&c->emitted_null, true, memory_order_relaxed);
+}
+
+static void ts_mvar_task_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id;
+    ts_mvar_ctx_t* c = (ts_mvar_ctx_t*)vctx;
+    if (c->src->type == RAY_F64 || c->src->type == RAY_F32)
+        ts_mvar_tasks(c, true, start, end);
+    else
+        ts_mvar_tasks(c, false, start, end);
 }
 
 static ray_t* moving_variance_vec_eager(ray_t* x, uint16_t opcode,
