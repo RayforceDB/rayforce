@@ -63,6 +63,7 @@ uint64_t ray_vm_willneed_bytes(void) {
 #endif
 #if defined(RAY_OS_LINUX)
 #include <dirent.h>       /* /sys/block — the read-ahead caps */
+#include <link.h>         /* dl_iterate_phdr: the program's segments (ray_vm_advise_program) */
 #include <errno.h>        /* EINTR — ray_os_cgroup_stat_flush */
 #include <stdatomic.h>
 #include <sys/resource.h> /* getrusage: ray_io_counters */
@@ -277,6 +278,31 @@ void ray_vm_advise_willneed(void* ptr, size_t size) {
     for (; a < end; a += chunk)
         madvise((void*)a, end - a < chunk ? end - a : chunk, MADV_WILLNEED);
 }
+
+#if defined(RAY_OS_LINUX)
+/* The first object dl_iterate_phdr reports is the program itself: its
+ * loadable segments' file bytes, asked step by step (vm_willneed_step). */
+static int vm_program_advise(struct dl_phdr_info* info, size_t size, void* ctx) {
+    (void)size; (void)ctx;
+    const size_t chunk = vm_willneed_step();
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !ph->p_filesz) continue;
+        uintptr_t a = (uintptr_t)(info->dlpi_addr + ph->p_vaddr) & ~(uintptr_t)(vm_page_size() - 1);
+        uintptr_t end = (uintptr_t)(info->dlpi_addr + ph->p_vaddr + ph->p_filesz);
+        for (; a < end; a += chunk)
+            (void)madvise((void*)a, end - a < chunk ? end - a : chunk, MADV_WILLNEED);
+    }
+    return 1;
+}
+#endif
+
+void ray_vm_advise_program(void) {
+#if defined(RAY_OS_LINUX)
+    (void)dl_iterate_phdr(vm_program_advise, NULL);
+#endif
+}
+
 
 void ray_file_advise_willneed(int fd, int64_t off, int64_t len) {
 #if defined(RAY_OS_LINUX)
@@ -1694,6 +1720,7 @@ void ray_vm_advise_willneed(void* ptr, size_t size) {
 }
 
 void ray_file_advise_willneed(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
+void ray_vm_advise_program(void) {}
 
 void ray_file_writeback_start(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
 int  ray_file_writebehind_begin(const char* path) { (void)path; return -1; }
@@ -1997,6 +2024,7 @@ void ray_vm_advise_willneed(void* ptr, size_t size) {
     if (ptr && size) atomic_fetch_add_explicit(&vm_willneed_bytes, size, memory_order_relaxed);
 }
 void ray_file_advise_willneed(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
+void ray_vm_advise_program(void) {}
 void ray_file_writeback_start(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
 int  ray_file_writebehind_begin(const char* path) { (void)path; return -1; }
 void ray_file_writebehind_end(int fd) { (void)fd; }
