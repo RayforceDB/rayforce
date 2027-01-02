@@ -2219,15 +2219,16 @@ static void splay_warm_task(void* raw, uint32_t wid, int64_t start, int64_t end)
 }
 
 /* What the opens of columns [from, len) of `schema` (the .d of `dir`)
- * read, brought into the page cache over the pool's threads before they
- * run: a file's open waits on a read or two of a cold device, and one
- * after another the waits add up (tens of milliseconds for a hundred
- * columns); requested together they overlap.  Only with a pool free to
- * take tasks; the names are checked by the opens, here only skipped. */
+ * read, brought into the page cache before they run: a file's open waits
+ * on a read or two of a cold device, and one after another the waits add
+ * up (tens of milliseconds for a hundred columns); requested together
+ * they overlap.  Over the pool's threads, whose reads overlap even where
+ * a request without waiting reads nothing; on this thread where the pool
+ * takes no tasks (no workers, or this open inside a parallel region).
+ * The names are checked by the opens, here only skipped. */
 static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
     int64_t n = schema->len - from;
-    ray_pool_t* pool = ray_pool_get();   /* asked only now: the first ask starts its threads */
-    if (!ray_pool_par_dispatch_ok(pool, n, 2)) return;
+    if (n < 2) return;
     size_t dl = strlen(dir), bytes = (size_t)n * sizeof(char*);
     for (int64_t c = from; c < schema->len; c++) {
         size_t nl = 0;
@@ -2248,10 +2249,16 @@ static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
         paths[k++] = at;
         at += dl + nl + 2;
     }
-    if (k >= 2) {
+    /* the headers requested first, then the pool started (the first ask
+     * starts its threads): its start overlaps their reads */
+    for (int64_t i = 0; i < k; i++) ray_col_warm_ask(paths[i]);
+    ray_pool_t* pool = ray_pool_get();
+    if (k >= 2 && ray_pool_par_dispatch_ok(pool, k, 2)) {
         int64_t tasks = k < (int64_t)RAY_POOL_INIT_TASKS ? k : (int64_t)RAY_POOL_INIT_TASKS;
         splay_warm_ctx_t ctx = { (const char* const*)paths, k, (k + tasks - 1) / tasks };
         ray_pool_dispatch_n(pool, splay_warm_task, &ctx, (uint32_t)tasks);
+    } else {
+        for (int64_t i = 0; i < k; i++) ray_col_warm(paths[i]);
     }
     ray_free_raw(paths);
 }
@@ -2264,11 +2271,29 @@ static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
  * hold data, cached while the other headers leave.  That one cached too,
  * none is warmed. */
 enum { SPLAY_WARM_ASK = 3 };
-typedef struct { const char* dir; ray_t* schema; int64_t col; bool done; } splay_warm_t;
+typedef struct { const char* dir; ray_t* schema; int64_t col; bool done, syms; } splay_warm_t;
 
+/* The symfiles the columns [from, len) of `schema` (the .d of `dir`) have
+ * (the per-column layout), what their opens read requested at once
+ * (ray_sym_domain_warm): the opens, one after another, would each wait on
+ * the device in turn.  A column without one costs a failed open. */
+static void splay_warm_syms(const char* dir, ray_t* schema, int64_t from) {
+    char spath[1100];
+    for (int64_t c = from; c < schema->len; c++) {
+        size_t nl = 0;
+        const char* name = ray_str_vec_get(schema, c, &nl);
+        if (name && splay_col_name_safe(name, nl) &&
+            ray_splay_col_sym_path(spath, sizeof(spath), dir, name, nl))
+            ray_sym_domain_warm(spath);
+    }
+}
+
+/* The symfiles' reads are queued first: they overlap the column warm-up,
+ * and the start of the pool it may need. */
 static void splay_warm_rest(void* raw) {
     splay_warm_t* w = raw;
     w->done = true;
+    if (w->syms) splay_warm_syms(w->dir, w->schema, w->col);
     splay_warm_cols(w->dir, w->schema, w->col);
 }
 
@@ -2298,15 +2323,12 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
 
     int64_t ncols = schema->len;
     /* the warm-up (splay_warm_rest): Linux only, elsewhere ray_col_warm
-     * reads nothing */
+     * reads nothing.  Also without a pool to take it (-c 1, or this open
+     * inside a parallel region): then on this thread (splay_warm_cols) */
 #if defined(RAY_OS_LINUX)
-    /* none where no warm-up could be dispatched: a pool without workers
-     * (-c 1), or this open inside a parallel region; a pool not started
-     * yet is started by the warm-up that needs it */
-    ray_pool_t* live = ray_pool_live();
-    splay_warm_t warm = { dir, schema, 0, live && !ray_pool_par_dispatch_ok(live, 2, 2) };
+    splay_warm_t warm = { dir, schema, 0, false, col_syms };
 #else
-    splay_warm_t warm = { dir, schema, 0, true };
+    splay_warm_t warm = { dir, schema, 0, true, false };
 #endif
 
     ray_t* tbl = ray_table_new(ncols);
@@ -2314,6 +2336,8 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
         ray_release(schema);
         return tbl;
     }
+    char rdir[1024];
+    bool rdir_done = false, rdir_ok = false;
 
     /* Load each column */
     for (int64_t c = 0; c < ncols; c++) {
@@ -2363,7 +2387,8 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
                 return ray_error("range", "splayed %s: symfile path for column '%.*s' is too long",
                                  ray_err_path_n(dir, pbuf, 72), (int)name_len, name);
             }
-            if (stat(spath, &sst) == 0 && !col_syms) {
+            int sr = stat(spath, &sst);
+            if (sr == 0 && !col_syms) {
                 char pbuf[RAY_ERR_PATH_MAX + 1];
                 ray_release(schema);
                 ray_release(tbl);
@@ -2371,8 +2396,14 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
                                  "(symfile 'column), which a partition does not take",
                                  ray_err_path_n(dir, pbuf, 72), (int)name_len, name);
             }
-            if (stat(spath, &sst) == 0) {
-                cdom = ray_sym_domain_open(spath);
+            if (sr == 0) {
+                /* the directory resolved once for the table's symfiles */
+                if (!rdir_done) {
+                    rdir_done = true;
+                    rdir_ok = ray_sym_domain_resolve_dir(dir, rdir, sizeof(rdir));
+                }
+                cdom = rdir_ok ? ray_sym_domain_open_in(rdir, spath + strlen(dir) + 1)
+                               : ray_sym_domain_open(spath);
                 if (!cdom) {
                     char pbuf[RAY_ERR_PATH_MAX + 1];
                     ray_release(schema);

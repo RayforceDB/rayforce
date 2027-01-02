@@ -2612,6 +2612,20 @@ bool ray_col_file_cold(const char* path) {
 #endif
 }
 
+/* The header page of the column file at `path`, what its open reads first
+ * (ray_col_warm reads it to find the rest), requested without waiting.
+ * Best effort. */
+void ray_col_warm_ask(const char* path) {
+#if defined(RAY_OS_LINUX)
+    int fd = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd < 0) return;
+    ray_file_advise_willneed(fd, 0, RAY_ENC_DIR_OFF);
+    close(fd);
+#else
+    (void)path;
+#endif
+}
+
 /* What an open of the column file at `path` reads (col_mmap_impl) brought
  * into the page cache: the header page by an explicit read, and for
  * generation 2 the side table (ray_enccol_open) requested from it.  The

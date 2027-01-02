@@ -28,6 +28,7 @@
 #include "core/profile.h"
 #include "core/qlog.h"
 #include "core/crash.h"
+#include "core/platform.h"   /* ray_vm_advise_program: the code read ahead at start */
 #include "core/termesc.h"   /* argv, paths and hosts printed escaped (#1935) */
 #include "app/repl.h"
 #include "core/runtime.h"
@@ -119,7 +120,25 @@ static const char* flag_value(int argc, char** argv, int* i, const char* name) {
     return v;
 }
 
+/* Whether the command line starts a server: -p / --port among the flags
+ * (before a "--", past which tokens are the application's).  Read ahead
+ * of the parse, which needs the runtime. */
+static bool argv_serves(int argc, char** argv) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) break;
+        if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--port") == 0) return true;
+    }
+    return false;
+}
+
 int main(int argc, char** argv) {
+    /* A server's code asked into the page cache in one pass before
+     * anything runs: its startup and first queries then find it there
+     * instead of faulting it in page by page, one device read at a time.
+     * The requests do not wait for the reads.  Not for a one-shot run (a
+     * script, --version), which would read the whole program for the few
+     * pages it runs. */
+    if (argv_serves(argc, argv)) ray_vm_advise_program();
     /* Install the fatal-signal handler first: a crash during startup
      * should still produce a symbolized backtrace.  Handles the fault
      * signals only; term.c owns the graceful-shutdown set. */

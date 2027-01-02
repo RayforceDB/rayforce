@@ -63,6 +63,8 @@ uint64_t ray_vm_willneed_bytes(void) {
 #endif
 #if defined(RAY_OS_LINUX)
 #include <dirent.h>       /* /sys/block — the read-ahead caps */
+#include <link.h>         /* dl_iterate_phdr: the program's segments (ray_vm_advise_program) */
+#include <sys/vfs.h>      /* statfs: the program's filesystem (ray_vm_advise_program) */
 #include <errno.h>        /* EINTR — ray_os_cgroup_stat_flush */
 #include <stdatomic.h>
 #include <sys/resource.h> /* getrusage: ray_io_counters */
@@ -276,6 +278,53 @@ void ray_vm_advise_willneed(void* ptr, size_t size) {
     uintptr_t end = (uintptr_t)ptr + size;
     for (; a < end; a += chunk)
         madvise((void*)a, end - a < chunk ? end - a : chunk, MADV_WILLNEED);
+}
+
+#if defined(RAY_OS_LINUX)
+/* The first object dl_iterate_phdr reports is the program itself: its
+ * loadable segments' file bytes, asked step by step (vm_willneed_step). */
+static int vm_program_advise(struct dl_phdr_info* info, size_t size, void* ctx) {
+    (void)size; (void)ctx;
+    const size_t chunk = vm_willneed_step();
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !ph->p_filesz) continue;
+        uintptr_t a = (uintptr_t)(info->dlpi_addr + ph->p_vaddr) & ~(uintptr_t)(vm_page_size() - 1);
+        uintptr_t end = (uintptr_t)(info->dlpi_addr + ph->p_vaddr + ph->p_filesz);
+        for (; a < end; a += chunk)
+            (void)madvise((void*)a, end - a < chunk ? end - a : chunk, MADV_WILLNEED);
+    }
+    return 1;
+}
+#endif
+
+void ray_vm_advise_program(void) {
+#if defined(RAY_OS_LINUX)
+    static atomic_flag asked = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&asked)) return;
+    /* Not from squashfs (a snap): its read-ahead decompresses on the
+     * calling thread, so the request would read the whole program before
+     * it returns.  (An AppImage mounts through squashfuse, a FUSE
+     * filesystem, whose read-ahead does not wait.) */
+    enum { SQUASHFS_MAGIC_ = 0x73717368 };
+    struct statfs fs;
+    if (statfs("/proc/self/exe", &fs) == 0 && (unsigned long)fs.f_type == SQUASHFS_MAGIC_)
+        return;
+    (void)dl_iterate_phdr(vm_program_advise, NULL);
+#endif
+}
+
+
+void ray_file_advise_willneed(int fd, int64_t off, int64_t len) {
+#if defined(RAY_OS_LINUX)
+    if (fd < 0 || off < 0 || len <= 0) return;
+    const int64_t chunk = (int64_t)vm_willneed_step();
+    for (int64_t end = off + len; off < end; off += chunk)
+        (void)posix_fadvise(fd, (off_t)off, (off_t)(end - off < chunk ? end - off : chunk),
+                            POSIX_FADV_WILLNEED);
+#else
+    (void)fd; (void)off; (void)len;
+#endif
 }
 
 #if defined(__linux__)
@@ -1681,6 +1730,9 @@ void ray_vm_advise_willneed(void* ptr, size_t size) {
     PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
 }
 
+void ray_file_advise_willneed(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
+void ray_vm_advise_program(void) {}
+
 void ray_file_writeback_start(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
 int  ray_file_writebehind_begin(const char* path) { (void)path; return -1; }
 void ray_file_writebehind_end(int fd) { (void)fd; }
@@ -1982,6 +2034,8 @@ size_t ray_vm_page_size(void) {
 void ray_vm_advise_willneed(void* ptr, size_t size) {
     if (ptr && size) atomic_fetch_add_explicit(&vm_willneed_bytes, size, memory_order_relaxed);
 }
+void ray_file_advise_willneed(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
+void ray_vm_advise_program(void) {}
 void ray_file_writeback_start(int fd, int64_t off, int64_t len) { (void)fd; (void)off; (void)len; }
 int  ray_file_writebehind_begin(const char* path) { (void)path; return -1; }
 void ray_file_writebehind_end(int fd) { (void)fd; }

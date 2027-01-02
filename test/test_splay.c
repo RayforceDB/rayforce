@@ -3381,6 +3381,63 @@ static bool path_ends_with(const char* p, const char* tail) {
     size_t n = p ? strlen(p) : 0, k = strlen(tail);
     return n >= k && memcmp(p + n - k, tail, k) == 0;
 }
+/* A table's per-column symfiles open as the domains every other opener of
+ * those files gets (one domain per resolved file): with the table read
+ * through a link to its directory, and with a symfile that is itself a
+ * link to a file elsewhere, the columns' domains are those of the files'
+ * resolved paths. */
+static test_result_t test_per_column_symfile_domains_resolved(void) {
+#if !defined(RAY_OS_WINDOWS)
+    int64_t s_a = ray_sym_intern("a", 1), s_b = ray_sym_intern("b", 1);
+    enum { R = 4 };
+    ray_t* ca = ray_sym_vec_new(RAY_SYM_W64, R);
+    ray_t* cb = ray_sym_vec_new(RAY_SYM_W64, R);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ca)); TEST_ASSERT_FALSE(RAY_IS_ERR(cb));
+    ca->len = cb->len = R;
+    for (int i = 0; i < R; i++) {
+        ((int64_t*)ray_data(ca))[i] = ray_sym_intern(i & 1 ? "rd_one" : "rd_two", 6);
+        ((int64_t*)ray_data(cb))[i] = ray_sym_intern(i & 2 ? "rd_three" : "rd_four", i & 2 ? 8 : 7);
+    }
+    ray_t* t = ray_table_new(2);
+    t = ray_table_add_col(t, s_a, ca);
+    t = ray_table_add_col(t, s_b, cb);
+    ray_release(ca); ray_release(cb);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    const char* base = ray_test_tmp(TMP_SPLAY_BASE_LIT "/rdom");
+    rm_rf(base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(base), 0);
+    char dir[1024], link[1024], pa[1024], pb[1024], moved[1024], shared[1024];
+    TEST_PATHF(dir, "%s/t", base);
+    TEST_PATHF(link, "%s/l", base);
+    TEST_PATHF(pa, "%s/.a.sym", dir);
+    TEST_PATHF(pb, "%s/.b.sym", dir);
+    TEST_PATHF(moved, "%s/b.sym.elsewhere", base);
+    TEST_PATHF(shared, "%s/.sym", dir);
+    TEST_ASSERT_EQ_I(ray_splay_save_layout(t, dir, shared, RAY_COMPRESS_OFF, RAY_SYMFILE_COLUMN,
+                                           RAY_INDEX_ABSENT, false), RAY_OK);
+    ray_release(t);
+    TEST_ASSERT_EQ_I(symlink("t", link), 0);             /* the table's directory through a link */
+    TEST_ASSERT_EQ_I(rename(pb, moved), 0);
+    TEST_ASSERT_EQ_I(symlink(moved, pb), 0);             /* b's symfile a link to a file elsewhere */
+    ray_t* l = ray_read_splayed(link, NULL);
+    TEST_ASSERT_TRUE(l && !RAY_IS_ERR(l));
+    ray_sym_domain_t* da = ray_sym_domain_open(pa);
+    ray_sym_domain_t* db = ray_sym_domain_open(moved);
+    TEST_ASSERT_TRUE(da && db);
+    bool same_a = ray_sym_vec_domain(ray_table_get_col_idx(l, 0)) == da;
+    bool same_b = ray_sym_vec_domain(ray_table_get_col_idx(l, 1)) == db;
+    ray_sym_domain_release(da);
+    ray_sym_domain_release(db);
+    ray_release(l);
+    rm_rf(base);
+    TEST_ASSERT(same_a, "a column's domain is not its resolved symfile's");
+    TEST_ASSERT(same_b, "a linked symfile's domain is not its target's");
+    PASS();
+#else
+    SKIP("no symlinks");
+#endif
+}
+
 static test_result_t test_per_column_symfiles(void) {
     int64_t s_a = ray_sym_intern("a", 1), s_b = ray_sym_intern("b", 1), s_n = ray_sym_intern("n", 1);
     int64_t v[4] = { ray_sym_intern("pc_one", 6), ray_sym_intern("pc_two", 6),
@@ -3708,6 +3765,7 @@ const test_entry_t splay_entries[] = {
     { "splay/csv_quote_mode_per_file",    test_csv_splayed_quote_mode_per_file, splay_setup, splay_teardown },
     { "splay/save_hash_in_place",         test_save_hash_in_place,              splay_setup, splay_teardown },
     { "splay/per_column_symfiles",        test_per_column_symfiles,             splay_setup, splay_teardown },
+    { "splay/per_column_symfile_domains_resolved", test_per_column_symfile_domains_resolved, splay_setup, splay_teardown },
     { "splay/save_symfile_appends",       test_save_symfile_appends,            splay_setup, splay_teardown },
     { "splay/save_symfile_held_torn_tail", test_save_symfile_held_torn_tail,    splay_setup, splay_teardown },
     { NULL, NULL, NULL, NULL },

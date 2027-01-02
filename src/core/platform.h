@@ -181,6 +181,19 @@ void  ray_vm_advise_willneed(void* ptr, size_t size);
  * pool's trace summary, and tests of readers that must ask before they
  * read a mapped column they sample. */
 uint64_t ray_vm_willneed_bytes(void);
+/* Ask the kernel to start reading bytes [off, off+len) of open file `fd`
+ * into the page cache, without waiting, in steps it takes whole (one
+ * request reads at most the device's read-ahead).  Not counted in
+ * ray_vm_willneed_bytes.  Linux only; a no-op elsewhere.  Best effort. */
+void ray_file_advise_willneed(int fd, int64_t off, int64_t len);
+/* Ask the kernel to start reading the program's own file (its code and
+ * constant data, as mapped at exec) into the page cache, without waiting:
+ * read in one pass where startup and each query's first run would
+ * otherwise fault the code in page by page.  Page cache only, no resident
+ * memory of the process.  Once per process: later calls do nothing.
+ * Linux; a no-op elsewhere, and for a program on squashfs (a snap), whose
+ * read-ahead does not return before it has read. */
+void ray_vm_advise_program(void);
 /* Start writing back bytes [off, off+len) of open file `fd` without waiting
  * (Linux sync_file_range WRITE, issued by a background thread on a
  * descriptor of its own; a no-op elsewhere): a later fsync then finds them
