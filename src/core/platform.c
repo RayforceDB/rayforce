@@ -64,6 +64,7 @@ uint64_t ray_vm_willneed_bytes(void) {
 #if defined(RAY_OS_LINUX)
 #include <dirent.h>       /* /sys/block — the read-ahead caps */
 #include <link.h>         /* dl_iterate_phdr: the program's segments (ray_vm_advise_program) */
+#include <sys/vfs.h>      /* statfs: the program's filesystem (ray_vm_advise_program) */
 #include <errno.h>        /* EINTR — ray_os_cgroup_stat_flush */
 #include <stdatomic.h>
 #include <sys/resource.h> /* getrusage: ray_io_counters */
@@ -299,6 +300,13 @@ static int vm_program_advise(struct dl_phdr_info* info, size_t size, void* ctx) 
 
 void ray_vm_advise_program(void) {
 #if defined(RAY_OS_LINUX)
+    /* Not from squashfs (a snap, an AppImage): its read-ahead decompresses
+     * on the calling thread, so the request would read the whole program
+     * before it returns. */
+    enum { SQUASHFS_MAGIC_ = 0x73717368 };
+    struct statfs fs;
+    if (statfs("/proc/self/exe", &fs) == 0 && (unsigned long)fs.f_type == SQUASHFS_MAGIC_)
+        return;
     (void)dl_iterate_phdr(vm_program_advise, NULL);
 #endif
 }
