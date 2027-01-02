@@ -5545,6 +5545,43 @@ static test_result_t test_domain_index_refresh_in_place(void) {
     PASS();
 }
 
+/* The open of a symfile too small for an index writes nothing: an index
+ * and a hash sidecar found next to it (left by a larger file of the name
+ * mixed in from elsewhere; the writers remove them themselves, see
+ * test_domain_index_new_file_removes) stay as they are, and the symfile
+ * resolves by a walk, in a directory the process may not write as well. */
+static test_result_t test_domain_small_open_writes_nothing(void) {
+    const char* dir = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_ro");
+    (void)ray_test_rm_rf(dir);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    char sym[1100], ix[1100], ixh[1100];
+    snprintf(sym, sizeof sym, "%s/s.sym", dir);
+    snprintf(ix, sizeof ix, "%s/s.sym.ix", dir);
+    snprintf(ixh, sizeof ixh, "%s/s.sym.ixh", dir);
+    enum { NB = 2000, NS = 64 };
+    ix_gen(&ix_vb, "rl", NB);                  /* the larger file the index was written for */
+    size_t bsz = ix_strl(&ix_vb, NB, ix_sym2, ix_offs);
+    size_t ib = ix_make(ix_buf, ix_sym2, ix_offs, NB, bsz, NULL);
+    ix_gen(&ix_va, "ro", NS);
+    size_t sz = ix_strl(&ix_va, NS, ix_sym, ix_offs);
+    TEST_ASSERT(ix_write(sym, ix_sym, sz), "symfile");
+    TEST_ASSERT(ix_write(ix, ix_buf, ib), "an index left behind");
+    TEST_ASSERT(ix_write(ixh, ix_buf, 64), "a sidecar left behind");
+    for (int ro = 0; ro < 2; ro++) {
+        if (ro) TEST_ASSERT_EQ_I(chmod(dir, 0555), 0);
+        ray_sym_domain_t* dom = ray_sym_domain_open(sym);
+        bool ok = dom && ix_check_all(dom, &ix_va, NS) && !ix_info(dom).from_index;
+        if (dom) ray_sym_domain_release(dom);
+        if (ro) (void)chmod(dir, 0755);
+        TEST_ASSERT(ok, "the symfile resolves by a walk");
+        TEST_ASSERT_EQ_I(ix_read(ix, ix_buf2, sizeof ix_buf2), (long)ib);
+        TEST_ASSERT_MEM_EQ(ib, ix_buf2, ix_buf);    /* the index left as it was */
+        TEST_ASSERT_EQ_I(ix_read(ixh, ix_buf2, sizeof ix_buf2), 64);
+    }
+    (void)ray_test_rm_rf(dir);
+    PASS();
+}
+
 /* Every writer that makes a new file under a name first removes the index
  * a file of that name left; and an index write sweeps the temporary files
  * of writers that no longer run. */
@@ -6001,6 +6038,7 @@ static test_result_t test_domain_index_scenarios(void) {
 
 const test_entry_t domain_entries[] = {
     { "domain/index_build_and_use",     test_domain_index_build_and_use,     domain_setup, domain_teardown },
+    { "domain/small_open_writes_nothing", test_domain_small_open_writes_nothing, domain_setup, domain_teardown },
     { "domain/warm_reads_what_open_reads", test_domain_warm_reads_what_open_reads, domain_setup, domain_teardown },
     { "domain/index_long_strings",      test_domain_index_long_strings,      domain_setup, domain_teardown },
     { "domain/index_rejects_bad",       test_domain_index_rejects_bad,       domain_setup, domain_teardown },

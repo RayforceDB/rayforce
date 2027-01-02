@@ -1465,13 +1465,16 @@ static bool dom_index_image(ray_sym_domain_t* d, int64_t count) {
     d->ix_count = have ? count : 0;
     d->ix_end = have ? size : 0;
     d->ix_covered = have ? count : 0;
+    /* An index file next to a file too small for one is not removed here:
+     * every writer that makes a new file under the name removes the old
+     * file's index first (ray_sym_domain_index_remove), so one found here
+     * was left by a file mixed in from elsewhere, and an open writes
+     * nothing to remove it (a table on a read-only mount opens as well). */
     if (!have && count > 0 && b->end >= dom_ix_min()) {
         if (dom_blk_save(d->path, map, size, b, &d->map_id)) {
             d->ix_count = count;
             d->ix_end = b->end;
         }
-    } else if (!have && b->end < dom_ix_min() && dom_path_is_mapped(d->path, &d->map_id)) {
-        ray_sym_domain_index_remove(d->path);   /* one left by a larger file of the name */
     }
     return true;
 }
