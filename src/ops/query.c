@@ -59795,6 +59795,8 @@ static bool sg_row_local(ray_t* e, ray_t* tbl, const int64_t* outs, ray_t* const
     static const char* const names[] = {
         "if", "and", "or", "not", "nil?", "lower", "upper", "like", "strlen", "replace",
         "str-find", "trim", "substr", "neg", "abs", "div",
+        /* the parts of a date or a time */
+        "yyyy", "mm", "dd", "hh", "minute", "ss", "dow", "doy",
     };
     const char* nm = ray_fn_core_name(fn);
     bool ok = (fn->attrs & RAY_FN_ATOMIC) && !(fn->attrs & RAY_FN_SPECIAL_FORM);
@@ -59922,7 +59924,94 @@ static ray_t* sg_chunk(ray_t* src, const int64_t* cols, int nc, int64_t lo, int6
     return t ? t : ray_error("oom", NULL);
 }
 
+/* The bytes a row of `e` takes, the select computing it whole: an `if`
+ * whose every value is a text written in place gives a SYM column of
+ * those few texts, a byte a row; anything else, 8. */
+static int64_t sg_expr_row_bytes(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 4) return 8;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!es[0] || es[0]->type != -RAY_SYM || es[0]->i64 != sp_id("if")) return 8;
+    /* (if c1 v1 c2 v2 ... else): the values, and the else */
+    for (int64_t i = 2; i < e->len; i += 2) if (!es[i] || es[i]->type != -RAY_STR) return 8;
+    return es[e->len - 1] && es[e->len - 1]->type == -RAY_STR ? 1 : 8;
+}
+
+/* Does the select as written lower `e` whole to its plan (every call's
+ * head a builtin with a place in the lowering tables), which runs it with
+ * the grouping a morsel at a time, with no column as long as the table?
+ * `e` is a where: sg_row_local admitted, which bounds its depth. */
+static bool sg_lowered(ray_t* e) {
+    if (e->type != RAY_LIST) return true;
+    if ((e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* fn = es[0] && es[0]->type == -RAY_SYM && !ray_env_has_lexical_local(es[0]->i64)
+              ? ray_env_get_head(es[0]->i64) : NULL;
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->aux[15] & RAY_FNQ_LOWER)) return false;
+    for (int64_t i = 1; i < e->len; i++) if (!sg_lowered(es[i])) return false;
+    return true;
+}
+
+/* The bytes a row the select as written takes evaluating its where: `e`
+ * over the whole table: a byte a predicate's answer, 8 anything else's. */
+static int64_t sg_where_row_bytes(ray_t* e) {
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return 0;
+    ray_t** es = (ray_t**)ray_data(e);
+    static const char* const preds[] = { "==", "!=", "<", ">", "<=", ">=", "like", "nil?", "not", "and", "or" };
+    ray_t* fn = es[0] && es[0]->type == -RAY_SYM ? ray_env_get_head(es[0]->i64) : NULL;
+    const char* nm = fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY ? ray_fn_core_name(fn) : "";
+    int64_t b = 8;
+    for (size_t i = 0; i < sizeof preds / sizeof preds[0]; i++) if (strcmp(nm, preds[i]) == 0) b = 1;
+    for (int64_t i = 1; i < e->len; i++) b += sg_where_row_bytes(es[i]);
+    return b;
+}
+
+/* The share of the rows of `tbl` the where: `where` keeps, over SG_SAMPLES
+ * slices of SG_SAMPLE_ROWS rows at even strides over the table (the
+ * columns it reads, cols[0, nc)), and in *mixed the share of the rows
+ * kept among slices not kept whole; -1 when it raised: left to the select
+ * as written, which raises the same over the whole table and so sets the
+ * error state, trace and raised value over what the sample left.  The
+ * table has at least 2 * SG_MIN_CHUNK rows, so every slice is whole.  Rows
+ * kept in runs, as a table sorted on a column the where: reads keeps them,
+ * are seen a slice a stride: a run's share is off by at most two strides'
+ * rows (an eighth of the table), and a run shorter than a stride may fall
+ * between slices. */
+#define SG_SAMPLES     16
+#define SG_SAMPLE_ROWS 4096
+static double sg_where_share(ray_t* tbl, const int64_t* cols, int nc, ray_t* where, double* mixed) {
+    int64_t nrows = ray_table_nrows(tbl), kept = 0, mix = 0;
+    const int64_t* cid = select_clause_ids();
+    for (int k = 0; k < SG_SAMPLES; k++) {
+        int64_t lo = nrows / SG_SAMPLES * k;
+        ray_t* ct = sg_chunk(tbl, cols, nc, lo, lo + SG_SAMPLE_ROWS);
+        ray_t* d = ct && !RAY_IS_ERR(ct) ? sg_dict_new() : NULL;
+        d = d ? sg_put(d, cid[0], ct) : NULL;
+        d = d ? sg_put(d, cid[1], where) : NULL;
+        if (ct && !RAY_IS_ERR(ct)) ray_release(ct);
+        else if (ct) ray_error_free(ct);
+        ray_t* r = d ? ray_select(&d, 1) : NULL;   /* no by: a table */
+        if (d) ray_release(d);
+        if (!r || RAY_IS_ERR(r)) {
+            if (r) ray_error_free(r);
+            return -1.0;
+        }
+        int64_t kr = ray_table_nrows(r);
+        kept += kr;
+        if (kr < SG_SAMPLE_ROWS) mix += kr;
+        ray_release(r);
+    }
+    *mixed = (double)mix / (double)(SG_SAMPLES * SG_SAMPLE_ROWS);
+    return (double)kept / (double)(SG_SAMPLES * SG_SAMPLE_ROWS);
+}
+
+static ray_t* select_stream_group_in(ray_t* dict, bool direct);
 static ray_t* select_stream_group(ray_t* dict) {
+    return select_stream_group_in(dict, false);
+}
+
+/* `direct`: the nested form select_stream_direct made of a direct select,
+ * which streams only where the select as written would cross the room. */
+static ray_t* select_stream_group_in(ray_t* dict, bool direct) {
     if (!dict || dict->type != RAY_DICT) return NULL;
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
@@ -60112,8 +60201,9 @@ static ray_t* select_stream_group(ray_t* dict) {
     /* the chunk: within an eighth of the room under the watermark at the
      * bytes a row of it takes (its columns, a transient a call, an output) */
     int64_t wm = ray_heap_anon_watermark();
-    int64_t room = wm > 0 ? wm - ray_heap_anon_committed() + ray_heap_anon_reusable() : (INT64_C(1) << 40);
-    if (room < (INT64_C(256) << 20)) room = INT64_C(256) << 20;
+    int64_t real = ray_stream_test_room_get() > 0 ? ray_stream_test_room_get()
+                 : wm > 0 ? wm - ray_heap_anon_committed() + ray_heap_anon_reusable() : (INT64_C(1) << 40);
+    int64_t room = real < (INT64_C(256) << 20) ? INT64_C(256) << 20 : real;   /* the chunks' and the sink's */
     int64_t row_bytes = 0, out_bytes = 0;
     for (int i = 0; i < nc; i++) {
         ray_col_meta_t m;
@@ -60124,9 +60214,53 @@ static ray_t* select_stream_group(ray_t* dict) {
     out_bytes = 8 * (int64_t)(nin ? nin : nc) + 8 * nk;
     row_bytes += 16 * (int64_t)calls + out_bytes;
     int64_t chunk = test_rows;
+    if (chunk <= 0 && direct) {
+        /* direct, the chunks run apart from the grouping's one pass: only
+         * where the select as written would cross the room under the
+         * watermark as it is.  As written, its where: leaves a selection:
+         * two bytes a row kept in morsels not kept whole, with the builders'
+         * arrays grown by doubling beside it, six at the peak (a sample's
+         * slices kept whole stand for such morsels); not lowered, it also
+         * makes its calls' columns over every row first.  The grouping
+         * evaluates its computed keys over every row, unless the where:
+         * keeps at most a quarter of them (half, in contiguous runs:
+         * group_sel_precompact), when it gathers the columns it reads (the
+         * inner outputs) over the kept rows and evaluates the keys over
+         * those.  The share of rows kept: a sample's.  Between a quarter
+         * and a half, the larger cost. */
+        double kb = 0, cw = 0;
+        for (int j = 0; j < nk; j++) if (key_expr[j]) kb += (double)sg_expr_row_bytes(key_expr[j]);
+        for (int i = 0; i < nin; i++) {
+            if (!tbl_has_col(tbl, in_name[i])) continue;
+            ray_col_meta_t m;
+            ray_table_col_meta(tbl, in_name[i], &m);
+            cw += m.type == RAY_STR ? 16 : (double)ray_sym_elem_size(m.type, m.attrs);
+        }
+        double n = (double)nrows;
+        double wcalls = !where || sg_lowered(where) ? 0 : n * (double)sg_where_row_bytes(where);
+        double sel = where ? 6 : 0;                              /* the selection's, a row kept */
+        double most = kb > (cw + kb) / 2 ? kb : (cw + kb) / 2;   /* a row's most, whatever the share */
+        if (wcalls + n * (sel + most) <= (double)real) return NULL;
+        double share = 1.0, mixed = 0;
+        if (where) {
+            /* its columns, all among cols; a where: that reads none (a
+             * global's test) samples over the first, for the rows */
+            int64_t wcols[SG_MAX_COLS];
+            int nw = 0;
+            (void)sg_cols(where, tbl, wcols, &nw, 0);
+            if (nw == 0) wcols[nw++] = cols[0];
+            share = sg_where_share(tbl, wcols, nw, where, &mixed);
+            if (share < 0) return NULL;
+        }
+        double full = n * kb, gathered = share * n * (cw + kb);
+        double cost = !where || share * 2 > 1 ? full
+                    : share * 4 <= 1 ? gathered
+                    : (full > gathered ? full : gathered);
+        if (wcalls + mixed * n * sel + cost <= (double)real) return NULL;
+    }
     if (chunk <= 0) {
-        /* streaming pays where the inner result would crowd the room */
-        if ((double)nrows * (double)out_bytes <= (double)room / 4) return NULL;
+        /* nested, streaming pays where the inner result would crowd the room */
+        if (!direct && (double)nrows * (double)out_bytes <= (double)room / 4) return NULL;
         chunk = room / 8 / (row_bytes > 0 ? row_bytes : 1);
         if (chunk < SG_MIN_CHUNK) chunk = SG_MIN_CHUNK;
         if (chunk > SG_MAX_CHUNK) chunk = SG_MAX_CHUNK;
@@ -60256,6 +60390,133 @@ static ray_t* select_stream_group(ray_t* dict) {
     return decline ? NULL : result;
 }
 
+/* A select straight over a table, (select {from: T by: keys aggs where: p
+ * asc/desc: ... take: n}), with a key computed by an expression: the
+ * grouping evaluates it into a column as long as T's rows.  It is the
+ * nested select (select {from: (select {from: T where: p c: c ...}) by:
+ * keys aggs asc/desc: ... take: n}) whose inner outputs are the columns its
+ * keys and aggregates read, so it streams as that one does
+ * (select_stream_group, with the same admission, room and refusals): the
+ * key expressions run a chunk at a time (and the count distincts take
+ * their pairs a chunk at a time).  Keys that are columns the grouping
+ * engine reads in place, by range when encoded, and a count distinct of a
+ * column the bounded kernel counts by range: a select with no computed key
+ * is not taken.  NULL: run as written. */
+static bool sd_add_name(int64_t id, ray_t* tbl, int64_t* names, int* n) {
+    if (!tbl_has_col(tbl, id)) return true;
+    for (int i = 0; i < *n; i++) if (names[i] == id) return true;
+    if (*n >= SG_MAX_OUTS) return false;
+    names[(*n)++] = id;
+    return true;
+}
+static bool sd_names(ray_t* e, ray_t* tbl, int64_t* names, int* n, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) return (e->attrs & ATTR_QUOTED) || sd_add_name(e->i64, tbl, names, n);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!sd_names(es[i], tbl, names, n, depth + 1)) return false;
+    return true;
+}
+static ray_t* select_stream_direct(ray_t* dict) {
+    if (!dict || dict->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len != vals->len) return NULL;
+    const int64_t* cid = select_clause_ids();   /* from where by take asc desc nearest */
+    ray_t** vs = (ray_t**)ray_data(vals);
+    int64_t nd = keys->len;
+    ray_t *from = NULL, *by = NULL, *where = NULL;
+    bool sorted = false;
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (k == cid[0]) from = vs[i];
+        else if (k == cid[1]) where = vs[i];
+        else if (k == cid[2]) by = vs[i];
+        else if (k == cid[4] || k == cid[5]) sorted = true;
+        else if (k == cid[6]) return NULL;
+    }
+    if (!from || !by || !sorted || from->type != -RAY_SYM || (from->attrs & ATTR_QUOTED) ||
+        ray_sym_is_dotted(from->i64) || ray_env_has_lexical_local(from->i64)) return NULL;
+    ray_t* tbl = query_bound_value(from->i64);
+    if (!tbl || tbl->type != RAY_TABLE || !sg_dict_ok(dict)) return NULL;
+    int64_t test_rows = ray_stream_test_chunk_rows_get();
+    if (ray_table_nrows(tbl) < (test_rows > 0 ? 2 : 2 * SG_MIN_CHUNK)) return NULL;
+    /* the columns the keys and aggregates read: the inner outputs */
+    int64_t names[SG_MAX_OUTS];
+    int nn = 0;
+    bool pays = false;
+    if (by->type == -RAY_SYM && !(by->attrs & ATTR_QUOTED)) {
+        if (!sd_add_name(by->i64, tbl, names, &nn)) return NULL;
+    } else if (by->type == RAY_SYM && ray_is_vec(by)) {
+        for (int64_t j = 0; j < by->len; j++)
+            if (!sd_add_name(sym_cell_runtime_id(by, j), tbl, names, &nn)) return NULL;
+    } else if (by->type == RAY_DICT && sg_dict_ok(by)) {
+        ray_t** bv = (ray_t**)ray_data(ray_dict_vals(by));
+        for (int64_t j = 0; j < ray_dict_len(by); j++) {
+            if (!(bv[j]->type == -RAY_SYM && !(bv[j]->attrs & ATTR_QUOTED))) pays = true;
+            if (!sd_names(bv[j], tbl, names, &nn, 0)) return NULL;
+        }
+    } else return NULL;
+    ray_t* distinct_head = NULL;
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(cid, k)) continue;
+        ray_t* e = vs[i];
+        if (e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return NULL;
+        ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+        if (arg && arg->type == RAY_LIST && arg->len == 2 && !(arg->attrs & ATTR_QUOTED)) {
+            ray_t* dh = ((ray_t**)ray_data(arg))[0];
+            if (!dh || dh->type != -RAY_SYM || (dh->attrs & ATTR_QUOTED)) return NULL;
+            if (!distinct_head) {
+                ray_t* df = ray_env_has_lexical_local(dh->i64) ? NULL : ray_env_get(dh->i64);
+                if (!df || df->type != RAY_UNARY || (ray_unary_fn)(uintptr_t)df->i64 != ray_distinct_fn) return NULL;
+                distinct_head = dh;
+            }
+            arg = ((ray_t**)ray_data(arg))[1];   /* not-a-table */
+        }
+        if (!arg || arg->type != -RAY_SYM || (arg->attrs & ATTR_QUOTED) || !tbl_has_col(tbl, arg->i64) ||
+            !sd_add_name(arg->i64, tbl, names, &nn)) return NULL;
+    }
+    if (!pays || nn == 0) return NULL;
+    /* the nested select: the inner over T (its where:, the columns as
+     * outputs), the outer with this select's by:, outputs, sort and take */
+    ray_t* inner = sg_dict_new();
+    inner = inner ? sg_put(inner, cid[0], from) : NULL;
+    if (inner && where) inner = sg_put(inner, cid[1], where);
+    for (int i = 0; inner && i < nn; i++) {
+        ray_t* c = ray_sym(names[i]);
+        if (!c || RAY_IS_ERR(c)) { if (c) ray_error_free(c); ray_release(inner); inner = NULL; break; }
+        inner = sg_put(inner, names[i], c);
+        ray_release(c);
+    }
+    if (!inner) return NULL;
+    ray_t* form = ray_list_new(2);
+    ray_t* head = ray_sym(sp_id("select"));
+    if (!form || RAY_IS_ERR(form) || !head || RAY_IS_ERR(head)) {
+        if (form && !RAY_IS_ERR(form)) ray_release(form);
+        if (head && !RAY_IS_ERR(head)) ray_release(head);
+        ray_release(inner);
+        return NULL;
+    }
+    form = ray_list_append(form, head);
+    ray_release(head);
+    if (form && !RAY_IS_ERR(form)) form = ray_list_append(form, inner);
+    ray_release(inner);
+    if (!form || RAY_IS_ERR(form)) { if (form) ray_error_free(form); return NULL; }
+    ray_t* outer = sg_dict_new();
+    for (int64_t i = 0; outer && i < nd; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (k == cid[1]) continue;
+        outer = sg_put(outer, k, k == cid[0] ? form : vs[i]);
+    }
+    ray_release(form);
+    if (!outer) return NULL;
+    ray_t* r = select_stream_group_in(outer, true);
+    ray_release(outer);
+    return r;
+}
+
 /* The select `query` whose answer `r` (owned) has `rows` rows, at most one,
  * over the table `from` its from: gave: over no rows, the error it raises
  * over rows (#2052), from: none, or a where: that kept none of them, which
@@ -60291,6 +60552,7 @@ static ray_t* ray_select_lowered_in(ray_t** args, int64_t n, unsigned plan) {
     if (merged) args = &merged;
     if (!merged && n == 1) {
         ray_t* streamed = select_stream_group(args[0]);
+        if (!streamed) streamed = select_stream_direct(args[0]);
         if (streamed) return streamed;
     }
     ray_t* user = n > 0 ? args[0] : NULL;

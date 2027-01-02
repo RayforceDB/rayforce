@@ -5785,6 +5785,264 @@ static test_result_t test_radix_topn_waves_gen2(void) {
     PASS();
 }
 
+/* A radix grouping that keeps every group passes over its input in slices
+ * when the records of the whole input would not fit beside the groups
+ * (agg_radix_slice_rows): each slice is counted, scattered and grouped
+ * into partition tables that the next slice resumes.  Every answer is the
+ * one pass's byte for byte (ray_ser: values, order, types, attributes): a
+ * partition meets its rows in input order either way, so the groups are
+ * numbered alike and every state, a float sum and a variance included, is
+ * updated by the same values in the same order.  Shapes: two and three
+ * keys, few groups of many rows (each group spans every slice), nulls in
+ * keys and inputs, a where: selection, a SYM key, a mapped splayed copy
+ * and a compressed one (read by range).  The watermark is set past the
+ * committed memory, so the slices are the least the plan cuts (64K rows,
+ * four of 250k; 128 rows a partition, eight of a million rows in 1024
+ * partitions); with the room the box has, one pass, and one pass too when
+ * the room is the pools the workers emptied in the runs before. */
+/* The spill pools of the pool workers' heaps. */
+static void rs_count_spill_pools(ray_heap_t* h, void* ctx) {
+    for (uint32_t i = 0; i < h->pool_count; i++) *(int64_t*)ctx += h->pools[i].backed;
+}
+static int64_t rs_worker_spill_pools(void) {
+    int64_t n = 0;
+    ray_pool_each_worker_heap(rs_count_spill_pools, &n);
+    return n;
+}
+
+/* Each pool worker holds RS_FILL_POOLS empty pools or more, of which it can
+ * give back all but its last.  How a grouping's tasks fall to the threads
+ * is the scheduler's: the dispatching thread may take nearly all of them,
+ * and the workers' heaps then keep a pool or two of its groups.  Here a
+ * worker holds RS_FILL_POOLS blocks of order 24 (half a pool) at once, each
+ * in a pool of its own: an empty pool it has (parked or on the lists) or a
+ * new one; freed, those pools are empty.  The dispatching thread waits in
+ * its task until every worker has run one (30 s at most), so it takes no
+ * other.  NULL, or what went wrong. */
+#include <sched.h>          /* sched_yield: the dispatching thread's wait */
+#include "core/profile.h"   /* ray_profile_now_ns: its bound */
+#define RS_FILL_POOLS 8
+typedef struct {
+    _Atomic(uint32_t) done;      /* workers that have filled */
+    _Atomic(uint32_t) refused;   /* workers refused a block */
+    uint32_t          need;
+    int64_t           until;
+} rs_fill_t;
+static void rs_fill_task(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)start; (void)end;
+    rs_fill_t* f = raw;
+    if (wid != 0) {
+        ray_t* b[RS_FILL_POOLS];
+        bool all = true;
+        for (int i = 0; i < RS_FILL_POOLS; i++) {
+            b[i] = ray_alloc((16u << 20) - 4096);
+            all &= b[i] != NULL;
+        }
+        for (int i = 0; i < RS_FILL_POOLS; i++) if (b[i]) ray_free(b[i]);
+        if (!all) atomic_fetch_add_explicit(&f->refused, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&f->done, 1, memory_order_release);
+    }
+    while (atomic_load_explicit(&f->done, memory_order_acquire) < f->need &&
+           ray_profile_now_ns() < f->until)
+        sched_yield();
+}
+static const char* rs_fill_worker_pools(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) return "no pool worker";
+    rs_fill_t f = { .need = pool->n_workers,
+                    .until = ray_profile_now_ns() + (int64_t)30 * 1000000000 };
+    atomic_init(&f.done, 0);
+    atomic_init(&f.refused, 0);
+    ray_pool_dispatch_n(pool, rs_fill_task, &f, pool->n_workers + 1);
+    if (atomic_load(&f.done) < pool->n_workers) return "a worker never ran the fill";
+    if (atomic_load(&f.refused)) return "a block of the fill was refused";
+    return NULL;
+}
+
+static test_result_t test_radix_slices(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    agg_test_no_wide_dense(true);   /* wide sparse keys: the radix route */
+    ray_agg_tablestack = false;     /* few groups over many rows: radix, not the table stack */
+    char dir[96];
+    snprintf(dir, sizeof dir, "/tmp/rf_agg_radix_slices_%lld", wave_pid());
+    char src[2048];
+    snprintf(src, sizeof src,
+        "(set rs_i (til 250000)) "
+        "(set rs_a (%% (* rs_i 7919) 190000)) "
+        "(set rs_t (table [i a b c v w f s] (list rs_i rs_a (as 'I32 (%% rs_a 1000)) "
+        "(* 1000003 (%% (* rs_i 31) 997)) (as 'I16 (%% rs_i 2)) (as 'I16 (%% (* rs_i 13) 1900)) "
+        "(* (as 'F64 (- (%% (* rs_i 7) 1009) 500)) (at [0.1 1e15 3e-7 -2.5] (%% rs_i 4))) "
+        "(as 'SYM (as 'STR (%% (* rs_i 31) 70000)))))) "
+        "(set rs_n (update {from: rs_t a: 0Nl b: 0Ni where: (== (%% i 97) 0)})) "
+        "(set rs_n (update {from: rs_n w: 0Nh f: 0Nf where: (== (%% i 89) 0)})) "
+        "(.db.splayed.set \"%s/g0/\" rs_t {compress: false}) "
+        "(.db.splayed.set \"%s/g2/\" rs_t {compress: true}) "
+        "(set rs_0 (.db.splayed.get \"%s/g0/\")) "
+        "(set rs_2 (.db.splayed.get \"%s/g2/\"))",
+        dir, dir, dir, dir);
+    ray_t* setup = ray_eval_str(src);
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
+    static const char* const shapes[] = {
+        "(select {from:rs_t by:[a b] n:(count b) sv:(sum v) aw:(avg w) mn:(min w) mx:(max w)})",
+        "(select {from:rs_t by:c n:(count c) sf:(sum f) af:(avg f) vf:(var f) mf:(max f) sw:(sum w)})",
+        "(select {from:rs_t by:[c v] sf:(sum f) dv:(dev w) n:(count v)})",
+        "(select {from:rs_n by:[a b] n:(count w) sw:(sum w) sf:(sum f) mn:(min f)})",
+        "(select {from:rs_n by:c n:(count f) sf:(sum f) af:(avg f) mx:(max w)})",
+        "(select {from:rs_t by:[a b c] n:(count b) sv:(sum v) where:(< w 1500)})",
+        "(select {from:rs_t by:[s a] n:(count a) sf:(sum f)})",
+        "(select {from:rs_0 by:[a s] n:(count a) sv:(sum v) sf:(sum f)})",
+        "(select {from:rs_0 by:c sf:(sum f) mn:(min w) where:(> w 100)})",
+        "(select {from:rs_2 by:[a b] n:(count b) sf:(sum f) aw:(avg w)})",
+        "(select {from:rs_2 by:c sf:(sum f) vf:(var f) where:(< w 1700)})",
+    };
+    int64_t saved = wave_watermark_setting();
+    for (size_t c = 0; c < sizeof(shapes) / sizeof(shapes[0]); c++) {
+        agg_route_reset();
+        ray_t* base = ray_eval_str(shapes[c]);
+        agg_route_stats_t bst = agg_route_stats();
+        TEST_ASSERT_NOT_NULL(base); TEST_ASSERT_FALSE(RAY_IS_ERR(base));
+        TEST_ASSERT_FMT(bst.routes[AGG_ROUTE_V2_RADIX] == 1, "case %zu not radix", c);
+        TEST_ASSERT_FMT(bst.radix_slices == 0, "case %zu sliced with room", c);
+        ray_heap_set_anon_watermark(1);
+        agg_route_reset();
+        ray_t* r = ray_eval_str(shapes[c]);
+        agg_route_stats_t st = agg_route_stats();
+        ray_heap_set_anon_watermark(saved);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_RADIX] == 1, "case %zu sliced not radix", c);
+        TEST_ASSERT_FMT(st.radix_slices == 4, "case %zu slices %u", c, st.radix_slices);
+        TEST_ASSERT_FMT(cp_ser_eq(base, r), "case %zu differs", c);
+        ray_release(r); ray_release(base);
+    }
+    /* an independent oracle for the float sum of the many-row groups: each
+     * group's rows added in input order by a fold */
+    ray_heap_set_anon_watermark(1);
+    ray_t* chk = ray_eval_str(
+        "(set rs_g (select {from:rs_t by:c sf:(sum f)})) "
+        "(all (== (take (at rs_g 'sf) 50) (map (fn [k] (fold (fn [x y] (+ x y)) 0.0 "
+        "(at (at rs_t 'f) (where (== (at rs_t 'c) k))))) (take (at rs_g 'c) 50))))");
+    ray_heap_set_anon_watermark(saved);
+    TEST_ASSERT_NOT_NULL(chk); TEST_ASSERT_FALSE(RAY_IS_ERR(chk));
+    TEST_ASSERT_EQ_I(chk->i64, 1);
+    ray_release(chk);
+    /* A million rows make 1024 partitions: a slice keeps at least 128 rows
+     * a partition (131072, eight slices), not the 64K floor alone (16). */
+    ray_t* big = ray_eval_str(
+        "(set rs_mi (til 1000000)) "
+        "(set rs_m (table [a b v] (list (% (* rs_mi 7919) 700000) (as 'I32 (% rs_mi 3)) "
+        "(as 'I16 (% rs_mi 5)))))");
+    TEST_ASSERT_NOT_NULL(big); TEST_ASSERT_FALSE(RAY_IS_ERR(big)); ray_release(big);
+    const char* mq = "(select {from:rs_m by:[a b] n:(count b) sv:(sum v)})";
+    agg_route_reset();
+    ray_t* mbase = ray_eval_str(mq);
+    agg_route_stats_t mst = agg_route_stats();
+    TEST_ASSERT_NOT_NULL(mbase); TEST_ASSERT_FALSE(RAY_IS_ERR(mbase));
+    TEST_ASSERT_FMT(mst.routes[AGG_ROUTE_V2_RADIX] == 1 && mst.radix_slices == 0,
+                    "million rows: radix %llu slices %u",
+                    (unsigned long long)mst.routes[AGG_ROUTE_V2_RADIX], mst.radix_slices);
+    ray_heap_set_anon_watermark(1);
+    agg_route_reset();
+    ray_t* mr = ray_eval_str(mq);
+    mst = agg_route_stats();
+    ray_heap_set_anon_watermark(saved);
+    TEST_ASSERT_NOT_NULL(mr); TEST_ASSERT_FALSE(RAY_IS_ERR(mr));
+    TEST_ASSERT_FMT(mst.routes[AGG_ROUTE_V2_RADIX] == 1, "million rows sliced not radix");
+    TEST_ASSERT_FMT(mst.radix_slices == 8, "million rows: slices %u", mst.radix_slices);
+    TEST_ASSERT_FMT(cp_ser_eq(mbase, mr), "million rows differ");
+    ray_release(mr); ray_release(mbase);
+    /* The groups of the runs above were freed into the pool workers'
+     * heaps, whose emptied pools stay mapped and counted.  The workers
+     * cannot give them back inside the dispatch that allocates the groups
+     * again; the slice plan gives them back first (ray_heap_make_room): with
+     * the watermark just over the committed memory, and this thread's heap
+     * with no empty pool to give, what the workers' heaps free holds the
+     * 250k rows' one pass. */
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(2), RAY_OK);
+    ray_t* many = ray_eval_str(
+        "(set rs_wi (til 4000000)) "
+        "(set rs_w (table [a] (list (% (* rs_wi 7919) 100000007)))) "
+        "(count (select {from:rs_w by:a n:(count a)}))");
+    TEST_ASSERT_NOT_NULL(many); TEST_ASSERT_FALSE(RAY_IS_ERR(many));
+    TEST_ASSERT_EQ_I(many->i64, 4000000);
+    ray_release(many);
+    ray_heap_gc();
+    ray_heap_direct_cache_drain();
+    const char* fill = rs_fill_worker_pools();
+    TEST_ASSERT_FMT(fill == NULL, "worker pools: %s", fill);
+    /* this thread's heap's free blocks held, so none of its pools is empty:
+     * what the plan gives back is the worker's empty pools, RS_FILL_POOLS
+     * or more however the grouping's tasks fell, all but its last */
+    int64_t own = ray_heap_anon_reusable();
+    int64_t nhold = own / 2048 + 1;
+    void** hold = ray_alloc_raw((size_t)nhold * sizeof(void*));
+    TEST_ASSERT_NOT_NULL(hold);
+    for (int64_t h = 0; h < nhold; h++) hold[h] = ray_alloc_raw(2048);
+    int64_t before = ray_heap_anon_committed();
+    ray_heap_set_anon_watermark(before + 1);
+    agg_route_reset();
+    ray_t* wr = ray_eval_str(shapes[0]);
+    agg_route_stats_t wst = agg_route_stats();
+    int64_t after = ray_heap_anon_committed();
+    ray_heap_set_anon_watermark(saved);
+    for (int64_t h = 0; h < nhold; h++) ray_free_raw(hold[h]);
+    ray_free_raw(hold);
+    TEST_ASSERT_NOT_NULL(wr); TEST_ASSERT_FALSE(RAY_IS_ERR(wr));
+    TEST_ASSERT_FMT(wst.routes[AGG_ROUTE_V2_RADIX] == 1, "emptied pools: not radix");
+    TEST_ASSERT_FMT(wst.radix_slices == 0, "emptied pools: slices %u (committed %lld before, %lld after; own %lld)",
+                    wst.radix_slices, (long long)before, (long long)after, (long long)own);
+    ray_release(wr);
+    /* The records fit the room, a group a row beside them does not: the
+     * workers' emptied pools are given back all the same, and the groups
+     * spill nowhere.  The records of the 250k rows (twice a record and a
+     * partition id a row, a record of two keys and three inputs) take less
+     * than 32 MB; a group a row (five states, two keys, a first row and
+     * hash slots: over 100 bytes) more than 25 MB beside them. */
+    many = ray_eval_str("(count (select {from:rs_w by:a n:(count a)}))");
+    TEST_ASSERT_NOT_NULL(many); TEST_ASSERT_FALSE(RAY_IS_ERR(many));
+    TEST_ASSERT_EQ_I(many->i64, 4000000);
+    ray_release(many);
+    ray_heap_gc();
+    ray_heap_direct_cache_drain();
+    fill = rs_fill_worker_pools();
+    TEST_ASSERT_FMT(fill == NULL, "worker pools: %s", fill);
+    own = ray_heap_anon_reusable();
+    nhold = own / 2048 + 1;
+    hold = ray_alloc_raw((size_t)nhold * sizeof(void*));
+    TEST_ASSERT_NOT_NULL(hold);
+    for (int64_t h = 0; h < nhold; h++) hold[h] = ray_alloc_raw(2048);
+    int64_t spills = rs_worker_spill_pools();
+    before = ray_heap_anon_committed();
+    ray_heap_set_anon_watermark(before + (INT64_C(32) << 20));
+    agg_route_reset();
+    wr = ray_eval_str(shapes[0]);
+    wst = agg_route_stats();
+    ray_heap_direct_cache_drain();
+    after = ray_heap_anon_committed();
+    int64_t spilled = rs_worker_spill_pools() - spills;
+    ray_heap_set_anon_watermark(saved);
+    for (int64_t h = 0; h < nhold; h++) ray_free_raw(hold[h]);
+    ray_free_raw(hold);
+    TEST_ASSERT_NOT_NULL(wr); TEST_ASSERT_FALSE(RAY_IS_ERR(wr));
+    TEST_ASSERT_FMT(wst.routes[AGG_ROUTE_V2_RADIX] == 1, "groups' room: not radix");
+    TEST_ASSERT_FMT(wst.radix_slices == 0, "groups' room: slices %u", wst.radix_slices);
+    TEST_ASSERT_FMT(after < before && spilled == 0,
+                    "groups' room: committed %lld before, %lld after; %lld spill pools",
+                    (long long)before, (long long)after, (long long)spilled);
+    ray_release(wr);
+    char cleanup[256];
+    snprintf(cleanup, sizeof cleanup,
+             "(set rs_0 0) (set rs_2 0) (.sys.exec \"rm -rf %s\")", dir);
+    ray_release(ray_eval_str(cleanup));
+    ray_release(ray_eval_str("(set rs_i 0) (set rs_a 0) (set rs_t 0) (set rs_n 0) (set rs_g 0) "
+                             "(set rs_mi 0) (set rs_m 0) (set rs_wi 0) (set rs_w 0)"));
+    ray_agg_tablestack = true;
+    agg_test_no_wide_dense(false);
+    PASS();
+}
+
+
 #if defined(__linux__)
 #include <dirent.h>
 #include <fcntl.h>
@@ -9801,6 +10059,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/group_bridge_lambda_aggregate", test_group_bridge_lambda_aggregate, contract_setup, contract_teardown },
     { "agg_contract/radix_topn_waves", test_radix_topn_waves, contract_setup, contract_teardown },
     { "agg_contract/radix_topn_waves_gen2", test_radix_topn_waves_gen2, contract_setup, contract_teardown },
+    { "agg_contract/radix_slices", test_radix_slices, contract_setup, contract_teardown },
     { "agg_contract/timespan_rank_admission", test_timespan_rank_admission, contract_setup, contract_teardown },
     { "agg_contract/timespan_rank_slice", test_timespan_rank_slice, contract_setup, contract_teardown },
     { "agg_contract/rank_widths_nulls_slices", test_rank_widths_nulls_and_slices, contract_setup, contract_teardown },

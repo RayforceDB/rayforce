@@ -4847,6 +4847,11 @@ static bool heap_make_room(size_t bytes) {
 #endif
 }
 
+bool ray_heap_make_room(int64_t bytes) {
+    if (bytes <= 0 || !heap_anon_would_exceed((size_t)bytes)) return false;
+    return heap_make_room((size_t)bytes);
+}
+
 void ray_heap_release_pages(void) {
     /* Explicit release: callers asking for pages back get them NOW —
      * no aging — but still skip blocks already released. */

@@ -230,6 +230,7 @@ static void stream_teardown(void) {
     ray_stream_test_max_groups(0);
     ray_stream_test_sink_room(0);
     ray_stream_test_memo_room(0);
+    ray_stream_test_room(0);
     teardown();
 }
 
@@ -237,11 +238,12 @@ static void stream_teardown(void) {
  * one: serialized bytes, each column's type and attributes, a SYM
  * column's vocabulary, or the same error and message; and, the reference
  * having run first, next to no runtime symbols added by the streamed run. */
-static test_result_t stream_cases(const char* const* queries, const bool* streams, size_t n) {
+static test_result_t stream_cases_ref(const char* const* queries, const bool* streams, size_t n,
+                                      void (*ref)(const char*, char*)) {
     for (size_t i = 0; i < n; i++) {
         char source[4096], reference[8192];
         snprintf(source, sizeof(source), "(select %s)", queries[i]);
-        materialized(source, reference);
+        ref(source, reference);
         /* the reference first: what it interns is there before the
          * streamed run, which then interns next to nothing */
         uint64_t runs0 = ray_stream_test_runs();
@@ -291,6 +293,10 @@ static test_result_t stream_cases(const char* const* queries, const bool* stream
         drop(got); drop(want);
     }
     PASS();
+}
+
+static test_result_t stream_cases(const char* const* queries, const bool* streams, size_t n) {
+    return stream_cases_ref(queries, streams, n, materialized);
 }
 
 static test_result_t test_select_stream_group(void) {
@@ -436,6 +442,175 @@ static test_result_t test_select_stream_group(void) {
     }
     ray_stream_test_max_groups(0);
     if (res.status != TEST_PASS) return res;
+    PASS();
+}
+
+/* A select straight over a table: the reference reads its table through
+ * (do T), which the direct stream does not take. */
+static void direct_ref(const char* src, char* dst) {
+    const char* p = strstr(src, "{from: ");
+    if (!p) { strcpy(dst, src); return; }
+    p += 7;
+    const char* e = p;
+    while ((*e >= 'A' && *e <= 'Z') || (*e >= 'a' && *e <= 'z') || (*e >= '0' && *e <= '9')) e++;
+    size_t head = (size_t)(p - src);
+    memcpy(dst, src, head);
+    dst += head;
+    dst += sprintf(dst, "(do %.*s)", (int)(e - p), p);
+    strcpy(dst, e);
+}
+
+/* A select straight over a table whose keys are computed or whose
+ * aggregates count distinct values streams as the nested select of its
+ * columns (select_stream_direct): the answer is the one as written, byte
+ * for byte; keys that are columns and plain aggregates, an aggregate of an
+ * expression, no sort over every key: as written. */
+static test_result_t test_select_stream_direct(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set i (til 20000))"
+        " (set G (table [i k h s u v w d]"
+        "  (list i (% i 5) (as 'I16 (% i 3))"
+        "   (as 'SYM (take [\"p\" \"\" \"Q\" \"r\" \"P\" \"q\" \"x\"] 20000))"
+        "   (map (fn [j] (if (== 0 (% j 11)) 0Nl (% (* j 31) 1009))) i)"
+        "   (as 'I32 (map (fn [j] (if (== 0 (% j 13)) 0N (% j 97))) i))"
+        "   (as 'I16 (map (fn [j] (if (== 0 (% j 17)) 0N (% (* j 7) 23))) i))"
+        "   (as 'DATE (+ 4000 (% (* i 7) 45)))))) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "direct fixture"); drop(r);
+    ray_stream_test_chunk_rows(4096);
+    static const char* const queries[] = {
+        /* a day of the month key, a count distinct, a where: */
+        "{from: G by: {dy: (dd d)} cnt: (count d) users: (count (distinct u)) where: (> h 0) asc: dy}",
+        "{from: G by: {dk: (% k 3)} c: (count u) d: (count (distinct u)) asc: dk}",
+        /* a null key from an expression */
+        "{from: G by: {uk: (% u 7)} c: (count v) d: (count (distinct w)) mx: (max w) asc: uk}",
+        "{from: G by: [k h] d: (count (distinct s)) c: (count u) where: (!= s \"\") desc: d asc: [k h] take: 3}",
+        "{from: G by: {dk: (% k 3) hh: h} c: (count u) av: (avg v) asc: [hh dk]}",
+        /* as written: column keys (a count distinct beside them or not),
+         * an aggregate of an expression, no sort over every key */
+        "{from: G by: k d: (count (distinct u)) sv: (sum v) asc: k}",
+        "{from: G by: k c: (count u) sv: (sum v) asc: k}",
+        "{from: G by: {dk: (% k 3)} c: (sum (* u 2)) asc: dk}",
+        "{from: G by: {dk: (% k 3)} c: (count u) d: (count (distinct u))}",
+        "{from: G by: {dk: (% k 3)} c: (count u) asc: c}",
+    };
+    static const bool streams[] = { true, true, true, false, true, false, false, false, false, false };
+    _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
+    test_result_t res = stream_cases_ref(queries, streams, sizeof(queries) / sizeof(queries[0]), direct_ref);
+    if (res.status != TEST_PASS) return res;
+    /* a local of the code around the select: an atom in the where:, one of
+     * a column's name read by a key, an aggregate or a nested select's
+     * output, as written (the chunk selects take no local) */
+    static const char* const locals[][2] = {
+        { "(do (let thr 40) (select {from: G by: {dk: (% k 3)} c: (count u) where: (> u thr) asc: dk}))",
+          "(do (let thr 40) (select {from: (do G) by: {dk: (% k 3)} c: (count u) where: (> u thr) asc: dk}))" },
+        { "(do (let u 2) (select {from: G by: {dk: (% k 3)} c: (count u) d: (count (distinct v)) asc: dk}))",
+          "(do (let u 2) (select {from: (do G) by: {dk: (% k 3)} c: (count u) d: (count (distinct v)) asc: dk}))" },
+        { "(do (let k 0) (select {from: G by: {kk: k hh: (% u 3)} c: (count u) asc: [kk hh]}))",
+          "(do (let k 0) (select {from: (do G) by: {kk: k hh: (% u 3)} c: (count u) asc: [kk hh]}))" },
+        { "(do (let u 2) (select {from: (select {from: G m: u}) by: m c: (count m) asc: m}))",
+          "(do (let u 2) (select {from: (do (select {from: (do G) m: u})) by: m c: (count m) asc: m}))" },
+    };
+    for (size_t i = 0; i < sizeof(locals) / sizeof(locals[0]); i++) {
+        ray_t* want = ray_eval_str(locals[i][1]);
+        char want_msg[512] = {0};
+        if (want && RAY_IS_ERR(want) && ray_error_msg()) snprintf(want_msg, sizeof(want_msg), "%s", ray_error_msg());
+        uint64_t runs0 = ray_stream_test_runs();
+        ray_t* got = ray_eval_str(locals[i][0]);
+        char got_msg[512] = {0};
+        if (got && RAY_IS_ERR(got) && ray_error_msg()) snprintf(got_msg, sizeof(got_msg), "%s", ray_error_msg());
+        TEST_ASSERT_FMT(ray_stream_test_runs() == runs0, "local case %zu streamed", i);
+        TEST_ASSERT_FMT(got && want && RAY_IS_ERR(got) == RAY_IS_ERR(want), "local case %zu: %s / %s", i,
+                        got_msg, want_msg);
+        if (RAY_IS_ERR(got)) {
+            TEST_ASSERT_FMT(!strcmp(got_msg, want_msg), "local case %zu: %s / %s", i, got_msg, want_msg);
+        } else {
+            ray_t* a = ray_ser(got), *b = ray_ser(want);
+            TEST_ASSERT(a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b), "local serialization");
+            TEST_ASSERT_FMT(a->len == b->len && !memcmp(ray_data(a), ray_data(b), a->len), "local case %zu", i);
+            drop(a); drop(b);
+        }
+        drop(got); drop(want);
+    }
+    PASS();
+}
+
+/* A direct select streams only where the select as written would cross
+ * the room: its where:'s selection (six bytes a row kept at its peak, none
+ * for rows kept in whole morsels; a sample's share) and, not lowered, its
+ * calls' columns over every row; then its computed
+ * keys (a text `if` key a byte a row, any other 8) over every row, or over
+ * the rows gathered when the where: keeps at most a quarter of them.  No
+ * chunk size, a room of 4 MB over 2.2M rows: each streamed or not, its
+ * answer the one as written. */
+static test_result_t test_select_stream_room(void) {
+    ray_t* r = ray_eval_str("(do (set j (til 2200000)) (set R (table [k u s] (list (% j 7) (% (* j 13) 50021)"
+                            " (as 'SYM (as 'STR (% j 1000)))))) (set flag 1) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "room fixture"); drop(r);
+    static const char* const queries[] = {
+        /* a computed key, 8 bytes a row: 17.6 MB */
+        "{from: R by: {m: (% k 3)} c: (count u) asc: m}",
+        /* under a where: that keeps next to no row: a few kilobytes */
+        "{from: R by: {m: (% k 3)} c: (count u) where: (== u 7) asc: m}",
+        /* under a where: that keeps every row */
+        "{from: R by: {m: (% k 3)} c: (count u) where: (>= u 0) asc: m}",
+        /* under a where: that keeps an eighth of the rows: gathered (k, u
+         * and the key, 24 bytes a row kept) 6.9 MB */
+        "{from: R by: {m: (% k 3)} c: (count u) where: (< u 6500) asc: m}",
+        /* a where: that raises: as written */
+        "{from: R by: {m: (% k 3)} c: (count u) where: (> (+ u \"a\") 0) asc: m}",
+        /* a text key: a byte a row, 2.2 MB */
+        "{from: R by: {m: (if (> u 5) \"big\" \"small\")} c: (count u) asc: m}",
+        /* a where: the plan does not lower, which keeps 1.1% of the rows:
+         * its substr and compare are columns as long as the table (8 bytes
+         * a row and a byte: 19.8 MB) */
+        "{from: R by: {m: (% k 3)} c: (count u) where: (== (substr s 0 2) \"12\") asc: m}",
+        /* a text key under a where: that keeps every row: the key's 2.2
+         * MB, the selection no more than its flags */
+        "{from: R by: {m: (if (> u 5) \"big\" \"small\")} c: (count u) where: (>= u 0) asc: m}",
+        /* ... and under one that keeps 90% of the rows, scattered: the
+         * selection's 11.9 MB */
+        "{from: R by: {m: (if (> u 5) \"big\" \"small\")} c: (count u) where: (< u 45019) asc: m}",
+    };
+    static const bool streams[] = { true, false, true, true, false, false, true, false, true };
+    _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
+    ray_stream_test_chunk_rows(0);
+    ray_stream_test_room(INT64_C(4) << 20);
+    test_result_t res = stream_cases_ref(queries, streams, sizeof(queries) / sizeof(queries[0]), direct_ref);
+    ray_stream_test_room(0);
+    if (res.status != TEST_PASS) return res;
+    /* as written, the grouping evaluates the key over every row unless the
+     * where: keeps at most a quarter of them; then it gathers the columns
+     * it reads (k and u, 16 bytes a row) over the rows kept and the key over
+     * those; the where:'s selection takes six bytes a row kept.  A where:
+     * keeping 30%: the key over every row, 17.6 MB, and 4 (past a 12 MB
+     * room, within 24); one keeping 10%: 0.22M rows of 24 bytes, 5.3 MB,
+     * and 1.3 (past 5 MB, within 12).  One keeping 90%: the text key's 2.2
+     * MB and 11.9 (past 8 MB, where two bytes a row kept would not be) */
+    static const struct { const char* q; int64_t room; bool streams; } shares[] = {
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 15006) asc: m}", INT64_C(12) << 20, true },
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 15006) asc: m}", INT64_C(24) << 20, false },
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 5002) asc: m}", INT64_C(5) << 20, true },
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 5002) asc: m}", INT64_C(12) << 20, false },
+        { "{from: R by: {m: (if (> u 5) \"big\" \"small\")} c: (count u) where: (< u 45019) asc: m}",
+          INT64_C(8) << 20, true },
+        /* between a quarter and a half kept, gathered or not as the rows
+         * lie: the larger, at 40% the gathered 21.1 MB over the key's 17.6,
+         * and 5.3 (past 24 MB, within 32) */
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 20008) asc: m}", INT64_C(24) << 20, true },
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (< u 20008) asc: m}", INT64_C(32) << 20, false },
+        /* a where: that reads no column, a global's test: every row or
+         * none, sampled over a column of the table */
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (== flag 1) asc: m}", INT64_C(4) << 20, true },
+        { "{from: R by: {m: (% k 3)} c: (count u) where: (== flag 2) asc: m}", INT64_C(4) << 20, false },
+    };
+    for (size_t i = 0; i < sizeof(shares) / sizeof(shares[0]); i++) {
+        ray_stream_test_room(shares[i].room);
+        res = stream_cases_ref(&shares[i].q, &shares[i].streams, 1, direct_ref);
+        ray_stream_test_room(0);
+        if (res.status != TEST_PASS) return res;
+    }
+    r = ray_eval_str("(do (set j 0) (set R 0) (set flag 0) 0)");
+    drop(r);
     PASS();
 }
 
@@ -788,6 +963,8 @@ const test_entry_t select_merge_entries[] = {
     {"select_merge/scopes", test_select_merge_scopes, setup, teardown},
     {"select_merge/review", test_select_merge_review, setup, teardown},
     {"select_merge/stream_group", test_select_stream_group, setup, stream_teardown},
+    {"select_merge/stream_direct", test_select_stream_direct, setup, stream_teardown},
+    {"select_merge/stream_room", test_select_stream_room, setup, stream_teardown},
     {"select_merge/stream_spill", test_select_stream_spill, setup, stream_spill_teardown},
     {"select_merge/stream_memo", test_select_stream_memo, setup, stream_spill_teardown},
     {NULL, NULL, NULL, NULL},
