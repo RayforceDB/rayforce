@@ -2219,11 +2219,13 @@ static void splay_warm_task(void* raw, uint32_t wid, int64_t start, int64_t end)
 }
 
 /* What the opens of columns [from, len) of `schema` (the .d of `dir`)
- * read, brought into the page cache over the pool's threads before they
- * run: a file's open waits on a read or two of a cold device, and one
- * after another the waits add up (tens of milliseconds for a hundred
- * columns); requested together they overlap.  Only with a pool free to
- * take tasks; the names are checked by the opens, here only skipped. */
+ * read, brought into the page cache before they run: a file's open waits
+ * on a read or two of a cold device, and one after another the waits add
+ * up (tens of milliseconds for a hundred columns); requested together
+ * they overlap.  Over the pool's threads, whose reads overlap even where
+ * a request without waiting reads nothing; on this thread where the pool
+ * takes no tasks (no workers, or this open inside a parallel region).
+ * The names are checked by the opens, here only skipped. */
 static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
     int64_t n = schema->len - from;
     if (n < 2) return;
@@ -2255,6 +2257,8 @@ static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
         int64_t tasks = k < (int64_t)RAY_POOL_INIT_TASKS ? k : (int64_t)RAY_POOL_INIT_TASKS;
         splay_warm_ctx_t ctx = { (const char* const*)paths, k, (k + tasks - 1) / tasks };
         ray_pool_dispatch_n(pool, splay_warm_task, &ctx, (uint32_t)tasks);
+    } else {
+        for (int64_t i = 0; i < k; i++) ray_col_warm(paths[i]);
     }
     ray_free_raw(paths);
 }
@@ -2319,13 +2323,10 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
 
     int64_t ncols = schema->len;
     /* the warm-up (splay_warm_rest): Linux only, elsewhere ray_col_warm
-     * reads nothing */
+     * reads nothing.  Also without a pool to take it (-c 1, or this open
+     * inside a parallel region): then on this thread (splay_warm_cols) */
 #if defined(RAY_OS_LINUX)
-    /* none where no warm-up could be dispatched: a pool without workers
-     * (-c 1), or this open inside a parallel region; a pool not started
-     * yet is started by the warm-up that needs it */
-    ray_pool_t* live = ray_pool_live();
-    splay_warm_t warm = { dir, schema, 0, live && !ray_pool_par_dispatch_ok(live, 2, 2), col_syms };
+    splay_warm_t warm = { dir, schema, 0, false, col_syms };
 #else
     splay_warm_t warm = { dir, schema, 0, true, false };
 #endif

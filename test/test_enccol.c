@@ -317,11 +317,12 @@ static test_result_t test_col_warm_reads_header(void) {
  * readahead window around it, and the question asked of it before
  * (ray_col_file_cold) reads no further either.  Skipped where the pages
  * cannot be dropped, where the filesystem cannot answer the question
- * (ray_col_file_cold of the other dropped column says cached), or where
- * there is no pool to warm over. */
+ * (ray_col_file_cold of the other dropped column says cached).  Twice:
+ * warmed over the pool, and on the opening thread, as where the pool takes
+ * no tasks (no workers, or the open inside a parallel region, which the
+ * second pass stands for). */
 static test_result_t test_col_warm_last_column(void) {
 #if defined(RAY_OS_LINUX)
-    if (!ray_pool_par_dispatch_ok(ray_pool_get(), 2, 2)) SKIP("no pool to warm over");
     const char* d = ray_test_tmp(ENCCOL_TMP "/wl");
     enum { NC = 6, N = 100000 };
     ray_t* t = ray_table_new(NC);
@@ -338,31 +339,35 @@ static test_result_t test_col_warm_last_column(void) {
     snprintf(p, sizeof p, "%s/c%d", d, NC - 1);
     snprintf(q, sizeof q, "%s/c%d", d, NC - 2);
     size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-    for (int k = 0; k < 2; k++) {      /* the last two dropped: the one before asks the filesystem */
-        int fd = open(k ? q : p, O_RDONLY);
-        TEST_ASSERT_TRUE(fd >= 0);
-        TEST_ASSERT_EQ_I(fsync(fd), 0);
-        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-        close(fd);
-    }
-    size_t sz = 0;
-    uint8_t* m = ray_vm_map_file(p, &sz);
-    TEST_ASSERT_TRUE(m && sz >= 4 * pg);
-    if (ray_vm_resident(m, pg) || ray_vm_resident(m + 2 * pg, pg)) {
+    for (int serial = 0; serial < 2; serial++) {
+        for (int k = 0; k < 2; k++) {      /* the last two dropped: the one before asks the filesystem */
+            int fd = open(k ? q : p, O_RDONLY);
+            TEST_ASSERT_TRUE(fd >= 0);
+            TEST_ASSERT_EQ_I(fsync(fd), 0);
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            close(fd);
+        }
+        size_t sz = 0;
+        uint8_t* m = ray_vm_map_file(p, &sz);
+        TEST_ASSERT_TRUE(m && sz >= 4 * pg);
+        if (ray_vm_resident(m, pg) || ray_vm_resident(m + 2 * pg, pg)) {
+            ray_vm_unmap_file(m, sz);
+            SKIP("the file's pages stay cached here");
+        }
+        if (!ray_col_file_cold(q)) {
+            ray_vm_unmap_file(m, sz);
+            SKIP("the filesystem cannot say what is cached without a read (RWF_NOWAIT)");
+        }
+        if (serial) atomic_store(&ray_parallel_flag, 1);
+        ray_t* r = ray_read_splayed(d, NULL);
+        if (serial) atomic_store(&ray_parallel_flag, 0);
+        bool head = ray_vm_resident(m, pg), past = ray_vm_resident(m + 2 * pg, pg);
         ray_vm_unmap_file(m, sz);
-        SKIP("the file's pages stay cached here");
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_ncols(r) == NC);
+        ray_release(r);
+        TEST_ASSERT(head, "the last column's header was not read");
+        TEST_ASSERT(!past, "the last column's open read it cold: it was not warmed");
     }
-    if (!ray_col_file_cold(q)) {
-        ray_vm_unmap_file(m, sz);
-        SKIP("the filesystem cannot say what is cached without a read (RWF_NOWAIT)");
-    }
-    ray_t* r = ray_read_splayed(d, NULL);
-    bool head = ray_vm_resident(m, pg), past = ray_vm_resident(m + 2 * pg, pg);
-    ray_vm_unmap_file(m, sz);
-    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_ncols(r) == NC);
-    ray_release(r);
-    TEST_ASSERT(head, "the last column's header was not read");
-    TEST_ASSERT(!past, "the last column's open read it cold: it was not warmed");
     PASS();
 #else
     SKIP("Linux only");
@@ -395,12 +400,12 @@ static void ws_hook(int ev, const char* path) {
  * asks for what their symfiles' opens read as well (ray_sym_domain_warm),
  * before it opens the first of them: by then the last column's symfile is
  * read, where the open alone would read it only when it gets to that
- * column.  Skipped where the pages cannot be dropped, or where there is no
- * pool to warm over. */
+ * column.  Skipped where the pages cannot be dropped.  Twice: with the
+ * pool, and as where the pool takes no tasks (the open inside a parallel
+ * region, which the second pass stands for). */
 static test_result_t test_col_warm_symfiles(void) {
 #if defined(RAY_OS_LINUX)
-    if (!ray_pool_par_dispatch_ok(ray_pool_get(), 2, 2)) SKIP("no pool to warm over");
-    const char* d = ray_test_tmp(ENCCOL_TMP "/ws");
+    const char* db = ray_test_tmp(ENCCOL_TMP "/ws");
     enum { NS = 3, N = 20000 };
     ray_t* t = ray_table_new(NS + 1);
     ray_t* v = ray_vec_new(RAY_I64, N); v->len = N;
@@ -419,41 +424,50 @@ static test_result_t test_col_warm_symfiles(void) {
         ray_release(s);
     }
     TEST_ASSERT_FALSE(RAY_IS_ERR(t));
-    char sym[1100];
-    snprintf(sym, sizeof sym, "%s/.sym", d);
-    TEST_ASSERT_EQ_I(ray_splay_save_layout(t, d, sym, RAY_COMPRESS_OFF, RAY_SYMFILE_COLUMN,
-                                           RAY_INDEX_ABSENT, false), RAY_OK);
+    char dirs[2][1024];                 /* a copy per pass: nothing of the first open is kept */
+    for (int k = 0; k < 2; k++) {
+        char sym[1100];
+        snprintf(dirs[k], sizeof dirs[k], "%s%d", db, k);
+        snprintf(sym, sizeof sym, "%s/.sym", dirs[k]);
+        TEST_ASSERT_EQ_I(ray_splay_save_layout(t, dirs[k], sym, RAY_COMPRESS_OFF, RAY_SYMFILE_COLUMN,
+                                               RAY_INDEX_ABSENT, false), RAY_OK);
+    }
     ray_release(t);
     static const char* const files[] = { "c0", "s1", "s2", "s3", ".s1.sym", ".s2.sym", ".s3.sym" };
-    for (size_t k = 0; k < sizeof files / sizeof files[0]; k++) {
-        char p[1100];
-        snprintf(p, sizeof p, "%s/%s", d, files[k]);
-        int fd = open(p, O_RDONLY);
-        TEST_ASSERT_TRUE(fd >= 0);
-        TEST_ASSERT_EQ_I(fsync(fd), 0);
-        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-        close(fd);
+    for (int serial = 0; serial < 2; serial++) {
+        const char* d = dirs[serial];
+        for (size_t k = 0; k < sizeof files / sizeof files[0]; k++) {
+            char p[1100];
+            snprintf(p, sizeof p, "%s/%s", d, files[k]);
+            int fd = open(p, O_RDONLY);
+            TEST_ASSERT_TRUE(fd >= 0);
+            TEST_ASSERT_EQ_I(fsync(fd), 0);
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            close(fd);
+        }
+        snprintf(g_ws_last, sizeof g_ws_last, "%s/.s%d.sym", d, NS);
+        char c0[1100];
+        snprintf(c0, sizeof c0, "%s/c0", d);
+        size_t pg = (size_t)sysconf(_SC_PAGESIZE), ls = 0, cs = 0;
+        uint8_t* lm = ray_vm_map_file(g_ws_last, &ls);
+        uint8_t* cm = ray_vm_map_file(c0, &cs);
+        TEST_ASSERT_TRUE(lm && cm);
+        bool cached = ray_vm_resident(lm, pg) || ray_vm_resident(cm, pg);
+        ray_vm_unmap_file(lm, ls);
+        ray_vm_unmap_file(cm, cs);
+        if (cached) SKIP("the files' pages stay cached here");
+        g_ws_headers = 0;
+        g_ws_read = false;
+        ray_sym_domain_test_hook(ws_hook);
+        if (serial) atomic_store(&ray_parallel_flag, 1);
+        ray_t* r = ray_read_splayed(d, NULL);
+        if (serial) atomic_store(&ray_parallel_flag, 0);
+        ray_sym_domain_test_hook(NULL);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_ncols(r) == NS + 1);
+        ray_release(r);
+        TEST_ASSERT_EQ_I(g_ws_headers, NS);
+        TEST_ASSERT(g_ws_read, "the last column's symfile was not asked for before the first symfile's open");
     }
-    snprintf(g_ws_last, sizeof g_ws_last, "%s/.s%d.sym", d, NS);
-    char c0[1100];
-    snprintf(c0, sizeof c0, "%s/c0", d);
-    size_t pg = (size_t)sysconf(_SC_PAGESIZE), ls = 0, cs = 0;
-    uint8_t* lm = ray_vm_map_file(g_ws_last, &ls);
-    uint8_t* cm = ray_vm_map_file(c0, &cs);
-    TEST_ASSERT_TRUE(lm && cm);
-    bool cached = ray_vm_resident(lm, pg) || ray_vm_resident(cm, pg);
-    ray_vm_unmap_file(lm, ls);
-    ray_vm_unmap_file(cm, cs);
-    if (cached) SKIP("the files' pages stay cached here");
-    g_ws_headers = 0;
-    g_ws_read = false;
-    ray_sym_domain_test_hook(ws_hook);
-    ray_t* r = ray_read_splayed(d, NULL);
-    ray_sym_domain_test_hook(NULL);
-    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_ncols(r) == NS + 1);
-    ray_release(r);
-    TEST_ASSERT_EQ_I(g_ws_headers, NS);
-    TEST_ASSERT(g_ws_read, "the last column's symfile was not asked for before the first symfile's open");
     PASS();
 #else
     SKIP("Linux only");
