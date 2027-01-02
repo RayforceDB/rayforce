@@ -1,0 +1,17 @@
+;; select must report errors raised while evaluating aggregate inputs.
+(set T29 (table [g v w] (list [a a a] [3 1 2] [2 3 4])))
+
+(avg [3 1 2] [2 3 4]) !- arity
+(select {from: T29 r: (avg v w)}) !- arity
+(select {from: T29 by: g r: (avg v w)}) !- arity
+(first (asc [3 1 2] 2)) !- arity
+(select {from: T29 r: (first (asc v 2))}) !- arity
+(select {from: T29 by: g r: (first (asc v 2))}) !- arity
+(min [3 1 2] [2 3 4]) -- [2 1 2]
+(max [3 1 2] [2 3 4]) -- [3 3 4]
+(quantile [3 1 2] 0.5) -- 2.0
+(wavg [3 1 2] [1 1 1]) -- 1.0
+;; Unary aggregate arity errors must survive both select plans.
+(sum [3 1 2] [2 3 4]) !- arity
+(select {from: T29 r: (sum v w)}) !- arity
+(select {from: T29 by: g r: (sum v w)}) !- arity
